@@ -659,6 +659,31 @@ def test_deploy_surface_requires_manual_dispatch(fake_host: dict[str, object]) -
     assert_pre_state_restored(fake_host)
 
 
+@pytest.mark.parametrize(("proof_result", "expected"), [(0, 0), (1, 1), (75, 75)])
+def test_verified_protected_push_consumes_resident_proof_before_mutation(fake_host, proof_result, expected):
+    update_state(fake_host, deploy_diff=["Dockerfile"])
+    fake_host["env"]["GITHUB_EVENT_NAME"] = "push"
+    fake_host["env"]["SCRUTATOR_REVIEWED_DEPLOY_SURFACE_SHA"] = ""
+    fake_bin = Path(fake_host["env"]["PATH"].split(":", 1)[0])
+    proof = fake_bin / "timeout"
+    proof.write_text(f"#!/bin/sh\nexit {proof_result}\n")
+    proof.chmod(0o755)
+    deploy = subprocess.run(
+        [str(SCRIPT), "--target-sha", TARGET_SHA, "--verified-push"],
+        cwd=fake_host["root"],
+        env=fake_host["env"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert deploy.returncode == expected, deploy.stderr
+    if expected == 0:
+        assert load_state(fake_host)["source_sha"] == TARGET_SHA
+        assert load_state(fake_host)["current_image"] == NEW_IMAGE
+    else:
+        assert_pre_state_restored(fake_host)
+
+
 def test_normal_later_push_deploy_remains_allowed(fake_host: dict[str, object]) -> None:
     state = load_state(fake_host)
     state["deploy_diff"] = []

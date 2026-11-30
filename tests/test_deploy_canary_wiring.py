@@ -54,9 +54,10 @@ def test_the_deploy_job_runs_the_committed_plan_after_the_deploy():
     assert "tools/canary_probe.py" in run
     assert "scrutator-production" in run and "scrutator-route-presence" in run
     assert "--phase post" in run
-    # the credential arrives through the environment and is never echoed
+    # The step owns the secret, while its child receives the token over stdin.
     assert "SCRUTATOR_CANARY_TOKEN" in json.dumps(canary.get("env", {}))
-    assert "echo" not in run.split("SCRUTATOR_CANARY_TOKEN")[-1].split("\n")[0]
+    assert "export -n SCRUTATOR_CANARY_TOKEN KB_OBSERVER_CLIENT_SECRET" in run
+    assert "--token-stdin" in run and '<"$token_input"' in run
 
 
 def test_the_plan_the_workflow_names_exists_and_carries_the_a2_308_probe():
@@ -177,15 +178,41 @@ def test_the_canary_mints_a_short_lived_reader_token_without_leaking_it():
     assert '"grant_type": "client_credentials"' in run
     assert '"scope": "kb:ltm.read"' in run and '"resource": "urn:arcanada:scrutator:ltm"' in run
     assert "https://auth.arcanada.ai/oidc/token" in run
-    # an explicitly configured canary token still wins over the mint
-    assert '[ -z "${SCRUTATOR_CANARY_TOKEN:-}" ]' in run
-    # 0600, exclusive create, always removed, masked, and the client secret is gone before the probes run
+    assert '[ -n "${SCRUTATOR_CANARY_TOKEN:-}" ]' in run
     assert "os.O_EXCL, 0o600" in run
-    assert "trap 'rm -f \"${token_file}\"' EXIT" in run
-    assert 'echo "::add-mask::${SCRUTATOR_CANARY_TOKEN}"' in run
-    assert run.index("unset KB_OBSERVER_CLIENT_SECRET") < run.index("python3 -I tools/canary_probe.py")
-    # the token is never printed any other way
-    printed = [
-        ln.strip() for ln in run.splitlines() if "SCRUTATOR_CANARY_TOKEN" in ln and ("echo" in ln or "printf" in ln)
-    ]
-    assert printed == ['echo "::add-mask::${SCRUTATOR_CANARY_TOKEN}"'], printed
+    assert """trap 'rm -f "$token_file"; rmdir "$token_dir"' EXIT""" in run
+    assert run.index("export -n") < run.index("python3 -I")
+    assert """3< <(printf '%s' "$KB_OBSERVER_CLIENT_SECRET")""" in run
+    assert run.index("unset KB_OBSERVER_CLIENT_SECRET SCRUTATOR_CANARY_TOKEN") < run.index(
+        "python3 -I tools/canary_probe.py"
+    )
+    assert "--token-stdin" in run
+
+
+def test_post_deploy_token_reaches_probe_only_on_stdin(tmp_path):
+    step = next(s for s in _deploy_steps() if s.get("id") == "canary")
+    fake = tmp_path / "python3"
+    fake.write_text("""#!/bin/bash
+set -euo pipefail
+[[ ! -v SCRUTATOR_CANARY_TOKEN && ! -v KB_OBSERVER_CLIENT_SECRET ]]
+[[ "$*" == *--token-stdin* ]]
+token=$(cat)
+[[ "$token" == inert-token ]]
+printf 'probe-ok\n'
+""")
+    fake.chmod(0o755)
+    result = subprocess.run(
+        ["/bin/bash", "-c", step["run"]],
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "RUNNER_TEMP": str(tmp_path),
+            "SCRUTATOR_CANARY_TOKEN": "inert-token",
+            "KB_OBSERVER_CLIENT_SECRET": "inert-unused",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "probe-ok\nprobe-ok\n"
+    assert list(tmp_path.glob("scrutator-reader.*")) == []

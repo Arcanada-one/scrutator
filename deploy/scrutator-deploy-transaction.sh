@@ -26,6 +26,7 @@ readonly DEPLOY_SURFACE=(
     # A2-457: the deploy job runs this preflight out of the TARGET checkout on the production host
     # before its sudo step; its verdict decides whether the broker is called at all.
     scripts/ci/runner-broker-preflight.sh
+    scripts/ci/scrutator-main-tip.sh
     # A2-329 (measured 2026-09-25): the deploy job runs this file on the production host out of
     # the TARGET checkout (post-deploy canary, rule C5), and its verdict decides the run. Outside
     # the surface it changed by push with no reviewed SHA. ONE file, not tools/: the job runs it
@@ -34,6 +35,7 @@ readonly DEPLOY_SURFACE=(
 )
 
 TARGET_SHA=""
+VERIFIED_PUSH=0
 PREVIOUS_SHA=""
 PREVIOUS_IMAGE=""
 ROLLBACK_TAG=""
@@ -85,7 +87,11 @@ validate_nonnegative_integer() {
 }
 
 parse_args() {
-    [[ "$#" -eq 2 && "$1" == "--target-sha" ]] || die "usage: $0 --target-sha <40-hex-sha>"
+    if [[ "$#" -eq 3 && "$3" == "--verified-push" ]]; then
+        VERIFIED_PUSH=1
+        set -- "$1" "$2"
+    fi
+    [[ "$#" -eq 2 && "$1" == "--target-sha" ]] || die "usage: $0 --target-sha <40-hex-sha> [--verified-push]"
     TARGET_SHA="$2"
     [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || die "target SHA must be 40 lowercase hexadecimal characters"
     validate_positive_integer "health attempts" "$HEALTH_ATTEMPTS"
@@ -101,6 +107,12 @@ ensure_state_dir() {
     mode="$(stat -c '%a' "$STATE_DIR")"
     [[ "$mode" == "700" ]] || die "preprovisioned state directory must have mode 0700"
     [[ -w "$STATE_DIR" ]] || die "state directory is not writable"
+}
+
+skip_superseded_push() {
+    log "superseded push; no transaction"
+    trap - EXIT
+    exit 75
 }
 
 validate_repository() {
@@ -121,13 +133,31 @@ validate_repository() {
     [[ "$PREVIOUS_SHA" =~ ^[0-9a-f]{40}$ ]] || die "current source SHA is invalid"
     git fetch origin main
     remote_sha="$(git rev-parse origin/main)"
-    [[ "$remote_sha" == "$TARGET_SHA" ]] || die "target SHA does not equal origin/main"
+    [[ "$remote_sha" =~ ^[0-9a-f]{40}$ ]] || die "invalid origin/main SHA"
+    if [[ "$remote_sha" != "$TARGET_SHA" ]]; then
+        if ((VERIFIED_PUSH)); then
+            skip_superseded_push
+        fi
+        die "target SHA does not equal origin/main"
+    fi
     git merge-base --is-ancestor "$PREVIOUS_SHA" "$TARGET_SHA" || die "deployment checkout diverged from target"
 }
 
 validate_deploy_surface() {
-    local changed_output
+    local changed_output proof_path code
     local -a changed=()
+    if ((VERIFIED_PUSH)); then
+        proof_path="$(dirname -- "${BASH_SOURCE[0]}")/scrutator_deploy_proof.py"
+        if timeout --kill-after=5s 120s /usr/bin/python3 -I "$proof_path" "$PREVIOUS_SHA" "$TARGET_SHA" "${DEPLOY_SURFACE[@]}"; then
+            return 0
+        else
+            code=$?
+            if ((code == 75)); then
+                skip_superseded_push
+            fi
+            die "protected push proof refused"
+        fi
+    fi
     changed_output="$(git diff --name-only "$PREVIOUS_SHA" "$TARGET_SHA" -- "${DEPLOY_SURFACE[@]}")" || \
         die "could not inspect deploy-surface changes"
     [[ -n "$changed_output" ]] && mapfile -t changed <<<"$changed_output"
@@ -424,6 +454,7 @@ deploy_candidate() {
     compose_project -f "$CHECKPOINT/candidate.override.yml" up -d --no-build scrutator
     wait_for_health || die "candidate failed bounded health checks"
     verify_running_image "$candidate_image"
+    [[ "$(git rev-parse HEAD)" == "$TARGET_SHA" ]] || die "deployed checkout SHA differs from target"
     verify_env_exact
 }
 
@@ -611,14 +642,28 @@ handle_exit() {
         printf 'scrutator-deploy: FATAL: rollback or finalization cleanup failed\n' >&2
         exit 90
     fi
+    if ((VERIFIED_PUSH && original_status == 75)); then
+        exit 1
+    fi
     exit "$original_status"
 }
 
 main() {
     parse_args "$@"
     cd "$PROJECT_ROOT"
+    if ((VERIFIED_PUSH)); then
+        # Only the explicit freshness check may surface the skipped status.
+        trap 'if (($? == 75)); then exit 1; fi' EXIT
+    fi
     validate_repository
     validate_deploy_surface
+    if ((VERIFIED_PUSH)); then
+        local live_sha
+        git fetch origin main
+        live_sha="$(git rev-parse origin/main)"
+        [[ "$live_sha" =~ ^[0-9a-f]{40}$ ]] || die "invalid origin/main SHA"
+        [[ "$live_sha" == "$TARGET_SHA" ]] || skip_superseded_push
+    fi
     capture_running_image
     trap handle_exit EXIT
     trap 'exit 130' INT

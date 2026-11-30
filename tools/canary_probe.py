@@ -42,8 +42,8 @@ Two observations decide instead, neither of which the handler's own answer can s
     is a handler answering "absent", and with the declaration that is a served route.
 When neither decides (OpenAPI unreadable and no usable fingerprint) the verdict is `not_measured`.
 
-Secrets: a token is read from the environment, sent in a header, and never written to the result,
-the log or the evidence file. Response bodies are recorded only as a length and a sha256.
+Secrets: a token can be supplied over stdin or selected from the environment and sent in a header.
+Tokens stay out of results, logs and evidence files. Response bodies are recorded only as a length and a sha256.
 """
 
 from __future__ import annotations
@@ -292,7 +292,16 @@ def subject_of(repo: Path, evidence_path: Path) -> tuple[dict, dict]:
     return subject, claim
 
 
-def run(plan: dict, base_url: str, phase: str, repo: Path, out: Path, timeout: float, offline: bool = False) -> dict:
+def run(
+    plan: dict,
+    base_url: str,
+    phase: str,
+    repo: Path,
+    out: Path,
+    timeout: float,
+    offline: bool = False,
+    token_override: str | None = None,
+) -> dict:
     if plan.get("schema") != "CanaryPlan/v1":
         raise Refusal("plan is not a CanaryPlan/v1")
     owner = plan.get("owner")
@@ -302,7 +311,9 @@ def run(plan: dict, base_url: str, phase: str, repo: Path, out: Path, timeout: f
                 f"MUTATING_PROBE_UNDECLARED: probe {spec['id']} is {spec.get('method')} but the plan "
                 f"declares neither mutating:true nor an owner (rule C4)"
             )
-    token = os.environ.get(plan["api_key_env"]) if plan.get("api_key_env") else None
+    token = token_override
+    if token is None and plan.get("api_key_env"):
+        token = os.environ.get(plan["api_key_env"])
     subject, _ = subject_of(repo, out.with_name(out.stem + ".source-evidence.json"))
 
     results, resident = [], None
@@ -388,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=".")
     parser.add_argument("--out", required=True)
     parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--token-stdin", action="store_true", help="read the canary token from standard input")
     parser.add_argument(
         "--offline", action="store_true", help="record every probe as not_measured without touching the contour"
     )
@@ -397,6 +409,9 @@ def main(argv: list[str] | None = None) -> int:
     plan = json.loads(raw)
     plan["_path"], plan["_digest"] = args.plan, "sha256:" + sha_bytes(raw)
     try:
+        token = sys.stdin.read(65537) if args.token_stdin else None
+        if token is not None and (len(token) > 65536 or "\r" in token or "\n" in token):
+            raise Refusal("invalid stdin credential")
         document = run(
             plan,
             args.base_url or plan["base_url"],
@@ -405,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.out),
             args.timeout,
             offline=args.offline,
+            token_override=token,
         )
     except Refusal as refusal:
         print(f"canary refused: {refusal}", file=sys.stderr)

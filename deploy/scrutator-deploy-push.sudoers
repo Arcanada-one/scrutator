@@ -1,0 +1,5 @@
+# Install in place of the original /etc/sudoers.d/scrutator-deploy.
+# The old broker only retains its read-only status command.
+Cmnd_Alias SCRUTATOR_DEPLOY_V2 = /usr/local/sbin/scrutator-deploy-push *, /usr/local/sbin/scrutator-deploy-broker status
+Defaults!SCRUTATOR_DEPLOY_V2 env_keep += "SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED"
+ci-runner-deploy ALL=(root) NOPASSWD:NOSETENV: SCRUTATOR_DEPLOY_V2

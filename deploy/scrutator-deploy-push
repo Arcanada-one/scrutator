@@ -1,0 +1,30 @@
+#!/bin/bash
+# Installed independently by Root. The runner supplies only the mode and target SHA.
+set -euo pipefail
+IFS=$'\n\t'
+[[ "$EUID" == 0 && "$#" == 2 && "$2" =~ ^[0-9a-f]{40}$ ]] || exit 2
+readonly release=/usr/local/libexec/scrutator-deploy-v2
+readonly state=/var/lib/scrutator/deploy-state
+[[ -d "$state" && ! -L "$state" && "$(stat -c '%u:%g:%a' "$state")" == 0:0:700 ]] || exit 2
+exec 9<"$state"
+flock -n 9 || exit 2
+
+env_args=()
+args=(--target-sha "$2")
+case "$1" in
+    push) args+=(--verified-push) ;;
+    manual)
+        grant="$release/manual-sha"
+        [[ -f "$grant" && ! -L "$grant" && "$(stat -c '%u:%g:%a:%h:%s' "$grant")" == 0:0:600:1:41 ]] || exit 2
+        [[ "$(<"$grant")" == "$2" ]] || exit 2
+        env_args+=("GITHUB_EVENT_NAME=workflow_dispatch" "SCRUTATOR_REVIEWED_DEPLOY_SURFACE_SHA=$2")
+        ;;
+    *) exit 2 ;;
+esac
+case "${SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED:-}" in
+    "") ;;
+    true|false) env_args+=("SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED=$SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED") ;;
+    *) exit 2 ;;
+esac
+exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
+    "${env_args[@]}" "$release/scrutator-deploy-transaction.sh" "${args[@]}"
