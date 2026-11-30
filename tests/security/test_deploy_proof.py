@@ -160,6 +160,33 @@ def test_includes_earlier_protected_merge_even_when_latest_merge_is_application_
     assert PROOF.protected_subjects(BASE, TARGET, paths) == [OTHER, TARGET]
 
 
+@pytest.mark.parametrize("flag", [None, "false", "TRUE", " true", "true ", "true"])
+def test_workflow_push_requires_exact_enable_flag(tmp_path, flag):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+    jobs = workflow["jobs"]["deploy"]["steps"]
+    freshness = next(step for step in jobs if step.get("id") == "freshness")
+    deploy = next(step for step in jobs if step.get("id") == "deploy")
+    assert freshness["if"] == "github.event_name == 'push'"
+    assert freshness["env"]["SCRUTATOR_PUSH_DEPLOY_ENABLED"] == "${{ vars.SCRUTATOR_PUSH_DEPLOY_ENABLED }}"
+    assert "github.event_name == 'workflow_dispatch' || steps.freshness.outputs.result == 'current'" in deploy["if"]
+    output = tmp_path / "output"
+    marker = tmp_path / "called"
+    command = tmp_path / "bash"
+    command.write_text('#!/bin/bash\n: >"$CALLS"\nprintf "%s\\n" "$GITHUB_SHA"\n')
+    command.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}:/usr/bin:/bin",
+        "GITHUB_SHA": TARGET,
+        "GITHUB_OUTPUT": str(output),
+        "CALLS": str(marker),
+    }
+    if flag is not None:
+        env["SCRUTATOR_PUSH_DEPLOY_ENABLED"] = flag
+    subprocess.run(["/bin/bash", "-c", freshness["run"]], env=env, check=True)
+    assert output.read_text() == ("result=current\n" if flag == "true" else "result=disabled\n")
+    assert marker.exists() == (flag == "true")
+
+
 @pytest.mark.parametrize(
     ("live_result", "manual", "installed", "expected", "status"),
     [

@@ -169,6 +169,11 @@ def route_presence(
     )
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
 def probe(base_url: str, spec: dict, token: str | None, timeout: float, resident: Resident | None = None) -> dict:
     url = base_url.rstrip("/") + spec["path"]
     method = spec.get("method", "GET").upper()
@@ -177,7 +182,9 @@ def probe(base_url: str, spec: dict, token: str | None, timeout: float, resident
     request.add_header("User-Agent", "aup-orchestrator/1.0")
     if body is not None:
         request.add_header("Content-Type", "application/json")
-    if spec.get("auth") == "bearer":
+    authenticated = spec.get("auth") == "bearer"
+    open_request = urllib.request.urlopen
+    if authenticated:
         if not token:
             # Rule C3 names this case explicitly: a refused credential is absence of measurement,
             # not a failed measurement. A contour whose canary secret is unset must not turn the
@@ -194,13 +201,16 @@ def probe(base_url: str, spec: dict, token: str | None, timeout: float, resident
                 "elapsed_ms": 0,
             }
         request.add_header("Authorization", "Bearer " + token)
+        open_request = urllib.request.build_opener(NoRedirect()).open
     started = time.time()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_request(request, timeout=timeout) as response:
             status, payload = response.status, response.read(65536)
     except urllib.error.HTTPError as error:
         # A 4xx IS an observation. The whole point of the negative probe is to read a 403.
-        status, payload = error.code, error.read(65536)
+        status = error.code
+        with error:
+            payload = b"" if authenticated and 300 <= status < 400 else error.read(65536)
     except Exception as error:  # noqa: BLE001 — an unreachable contour is absence of measurement (C3)
         return {
             "id": spec["id"],
@@ -224,6 +234,8 @@ def probe(base_url: str, spec: dict, token: str | None, timeout: float, resident
         "body_sha256": sha_bytes(payload),
         "body_bytes": len(payload),
     }
+    if authenticated and 300 <= status < 400:
+        return result | {"outcome": "failed", "reason": "authenticated probe refused to follow redirect"}
     expect, reasons, outcome = spec.get("expect", {}), [], "verified"
     if "status_in" in expect:
         if status in expect["status_in"]:

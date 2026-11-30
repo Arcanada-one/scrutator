@@ -79,8 +79,14 @@ jobs:
       - name: Read live main tip for the push
         id: freshness
         if: github.event_name == 'push'
+        env:
+          SCRUTATOR_PUSH_DEPLOY_ENABLED: ${{ vars.SCRUTATOR_PUSH_DEPLOY_ENABLED }}
         run: |
           set -euo pipefail
+          if [[ "${SCRUTATOR_PUSH_DEPLOY_ENABLED:-}" != true ]]; then
+            echo 'result=disabled' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
           tip=$(bash scripts/ci/scrutator-main-tip.sh)
           if [[ "$tip" == "$GITHUB_SHA" ]]; then
             echo 'result=current' >>"$GITHUB_OUTPUT"
@@ -183,8 +189,10 @@ jobs:
           # An explicitly set SCRUTATOR_CANARY_TOKEN still wins.
           KB_OBSERVER_CLIENT_SECRET: ${{ secrets.KB_OBSERVER_CLIENT_SECRET }}
         run: |
+          set +x
+          declare +x canary_token="${SCRUTATOR_CANARY_TOKEN:-}" reader_client_secret="${KB_OBSERVER_CLIENT_SECRET:-}"
+          unset SCRUTATOR_CANARY_TOKEN KB_OBSERVER_CLIENT_SECRET
           set -uo pipefail
-          export -n SCRUTATOR_CANARY_TOKEN KB_OBSERVER_CLIENT_SECRET
           umask 077
           # The producer is stdlib-only, so the host's interpreter is enough and no toolchain is
           # installed onto a production host to run it. An ABSENT interpreter is reported, never
@@ -206,51 +214,16 @@ jobs:
           token_dir="$(mktemp -d "${RUNNER_TEMP}/scrutator-reader.XXXXXXXX")" || exit 1
           token_file="$token_dir/token"
           trap 'rm -f "$token_file"; rmdir "$token_dir"' EXIT
-          if [ -n "${SCRUTATOR_CANARY_TOKEN:-}" ]; then
-            (set -C; printf '%s' "$SCRUTATOR_CANARY_TOKEN" >"$token_file") || exit 1
-          elif [ -n "${KB_OBSERVER_CLIENT_SECRET:-}" ]; then
-            if TOKEN_FILE="$token_file" python3 -I - 3< <(printf '%s' "$KB_OBSERVER_CLIENT_SECRET") <<'PY'
-          import base64
-          import json
-          import os
-          import urllib.parse
-          import urllib.request
-
-          with os.fdopen(3, encoding="utf-8") as source:
-              secret = source.read(65537)
-          if not secret or len(secret) > 65536:
-              raise SystemExit("invalid reader client credential")
-          credentials = base64.b64encode(f"kb-observer:{secret}".encode()).decode()
-          body = urllib.parse.urlencode({
-              "grant_type": "client_credentials",
-              "scope": "kb:ltm.read",
-              "resource": "urn:arcanada:scrutator:ltm",
-          }).encode()
-          request = urllib.request.Request(
-              "https://auth.arcanada.ai/oidc/token",
-              data=body,
-              headers={
-                  "Authorization": f"Basic {credentials}",
-                  "Content-Type": "application/x-www-form-urlencoded",
-                  "User-Agent": "Arcanada-Scrutator-Deploy-Canary/1.0",
-              },
-          )
-          with urllib.request.urlopen(request, timeout=15) as response:
-              token = json.load(response).get("access_token", "")
-          if not token:
-              raise SystemExit("token endpoint returned no access_token")
-          fd = os.open(os.environ["TOKEN_FILE"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-          with os.fdopen(fd, "w", encoding="utf-8") as handle:
-              handle.write(token)
-          PY
-            then
-              :
-            else
+          if [[ -n "$canary_token" ]]; then
+            (set -C; printf '%s' "$canary_token" >"$token_file") || exit 1
+          elif [[ -n "$reader_client_secret" ]]; then
+            if ! (set -C; printf '%s' "$reader_client_secret" |
+                python3 -I deploy/canary/mint_reader_token.py >"$token_file"); then
               # Reported, never swallowed: without a token the authenticated probe is not_measured.
               echo "::warning title=canary::could not mint the kb-observer reader token; the authenticated probe stays not_measured (rule C3)"
             fi
           fi
-          unset KB_OBSERVER_CLIENT_SECRET SCRUTATOR_CANARY_TOKEN
+          unset canary_token reader_client_secret
           token_input=/dev/null
           if [[ -f "$token_file" ]]; then
             token_input=$token_file
@@ -326,6 +299,7 @@ jobs:
         run: |
           set -euo pipefail
           case "${PUSH_RESULT:-}:${DEPLOYED:-skipped}:${CANARY:-none}" in
+            disabled:*)          level=notice  title="deploy: automatic push disabled" ;;
             superseded:*)        level=notice  title="deploy: superseded push skipped" ;;
             awaiting_install:*)  level=notice  title="deploy: waiting for verified push broker installation" ;;
             *:success:passed)       level=notice  title="deploy: DEPLOYED, canary green" ;;
@@ -338,7 +312,7 @@ jobs:
           esac
           transaction=${DEPLOYED:-skipped}
           case "${PUSH_RESULT:-}" in
-            superseded|awaiting_install) transaction=$PUSH_RESULT ;;
+            disabled|superseded|awaiting_install) transaction=$PUSH_RESULT ;;
           esac
           message="target=${GITHUB_SHA} transaction=$transaction canary=${CANARY:-none}"
           echo "::${level} title=${title}::${message}"

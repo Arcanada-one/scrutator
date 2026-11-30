@@ -80,8 +80,11 @@ if name == "git":
         print(state["source_sha"])
     elif args[:2] == ["rev-parse", "origin/main"]:
         print(state["target_sha"])
+    elif args == ["rev-parse", "--verify", "FETCH_HEAD"]:
+        print(state.get("cutover_tip", state["target_sha"]))
     elif args[:2] == ["fetch", "origin"]:
-        pass
+        if args[2] == "refs/heads/main" and state.get("cutover_fetch_fails"):
+            raise SystemExit(75)
     elif args[:2] == ["merge-base", "--is-ancestor"]:
         if state.get("diverged"):
             raise SystemExit(1)
@@ -299,9 +302,9 @@ def fake_host(tmp_path: Path) -> dict[str, object]:
     return {"root": root, "state_path": state_path, "state_dir": state_dir, "env": env}
 
 
-def run_deploy(fake_host: dict[str, object]) -> subprocess.CompletedProcess[str]:
+def run_deploy(fake_host: dict[str, object], *flags: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [str(SCRIPT), "--target-sha", TARGET_SHA],
+        [str(SCRIPT), "--target-sha", TARGET_SHA, *flags],
         cwd=fake_host["root"],
         env=fake_host["env"],
         text=True,
@@ -682,6 +685,40 @@ def test_verified_protected_push_consumes_resident_proof_before_mutation(fake_ho
         assert load_state(fake_host)["current_image"] == NEW_IMAGE
     else:
         assert_pre_state_restored(fake_host)
+
+
+@pytest.mark.parametrize(
+    ("push", "cutover_tip", "fetch_fails", "health", "expected"),
+    [
+        (True, "3" * 40, False, [True], 75),
+        (False, "3" * 40, False, [True], 1),
+        (True, "invalid", False, [True], 1),
+        (True, TARGET_SHA, True, [True], 1),
+        (True, "3" * 40, False, [False, False], 90),
+    ],
+)
+def test_post_build_main_check_keeps_resident_container(fake_host, push, cutover_tip, fetch_fails, health, expected):
+    previous_container = load_state(fake_host)["container_id"]
+    update_state(fake_host, cutover_tip=cutover_tip, cutover_fetch_fails=fetch_fails, health=health)
+    if push:
+        fake_bin = Path(fake_host["env"]["PATH"].split(":", 1)[0])
+        proof = fake_bin / "timeout"
+        proof.write_text("#!/bin/sh\nexit 0\n")
+        proof.chmod(0o755)
+
+    result = run_deploy(fake_host, *(["--verified-push"] if push else []))
+
+    assert result.returncode == expected, result.stderr
+    assert_pre_state_restored(fake_host)
+    state = load_state(fake_host)
+    assert state["container_id"] == previous_container
+    assert f"scrutator-deploy:{TARGET_SHA}" not in state["tags"]
+    calls = state["calls"]
+    build = next(i for i, call in enumerate(calls) if "candidate.override.yml build" in call)
+    assert calls.index("git fetch origin refs/heads/main") > build
+    assert not any(".override.yml up" in call for call in calls)
+    outcome = next(Path(fake_host["state_dir"]).glob("checkpoint.*/outcome")).read_text()
+    assert f"outcome={'rollback_failed' if expected == 90 else 'rolled_back'}\n" in outcome
 
 
 def test_normal_later_push_deploy_remains_allowed(fake_host: dict[str, object]) -> None:

@@ -48,7 +48,10 @@ command.
 ## 3. Enable verified main-push deployments
 
 The push job uses the separate `/usr/local/sbin/scrutator-deploy-push` entry
-point. Until Root installs it, a push records that it is awaiting installation.
+point. Enable it by setting the repository variable
+`SCRUTATOR_PUSH_DEPLOY_ENABLED` to exactly `true` after completing installation.
+An absent variable or any other value skips automatic deployment. When enabled
+before installation, a push records that it is awaiting installation.
 Until installation, manual dispatch uses the original broker. Installation
 replaces the runner's original deploy grant. Both modes then take a host lock
 and use the separate entry point. Manual mode requires a Root-written exact-SHA
@@ -65,6 +68,9 @@ minimum. Required checks and approval
 must precede the merge. GitHub API shapes that cannot prove these constraints
 are refused. Review every protected first-parent delta still ahead of the
 resident deployment. A later push cannot authorize an unreviewed earlier delta.
+The resident transaction reads main again after building the image and before
+replacing the container. A superseded push restores and verifies the previous
+state before reporting a skip. A failed freshness read fails the run.
 
 On the production host, from an independently reviewed source checkout
 containing the approved merge object, Root prepares the versioned assets.
@@ -116,7 +122,7 @@ mv -T -- "$next" "$entry"
 ```
 
 Hold the existing production change window during installation, with no manual
-deployment in flight. Once installed, Root can rerun the previously skipped push
+deployment in flight. Once installed and enabled, Root can rerun the previously skipped push
 on the still-current approved SHA. For proof of activation, require the completed
 deployment step, the exact deployed Git SHA and candidate image identity, and
 the canary verdict. If the target has been superseded, use the current main-push
@@ -133,6 +139,7 @@ mv -T -- "$grant" /usr/local/libexec/scrutator-deploy-v2/manual-sha
 ```
 
 Dispatch the workflow from main, confirm the exact SHA, and retire the grant
-after the run. Unpublishing the separate executable after all jobs finish
-disables the push route. The replaced sudoers policy still denies the old
+after the run. Clear the variable to disable automatic deployment on subsequent
+runs. Unpublishing the separate executable after all jobs finish removes the
+installed route. The replaced sudoers policy still denies the old
 mutating route.

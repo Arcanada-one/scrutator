@@ -49,6 +49,8 @@ ENV_INODE=""
 CHECKPOINT=""
 QUIESCED=0
 MUTATION_STARTED=0
+CUTOVER_STARTED=0
+SUPERSEDED_AFTER_BUILD=0
 ACTIVE_TIMERS=()
 SOURCE_RESTORED=0
 ENV_RESTORED=0
@@ -431,7 +433,7 @@ verify_raw_artifacts() {
 }
 
 deploy_candidate() {
-    local candidate_image existing=""
+    local candidate_image existing="" live_sha
     MUTATION_STARTED=1
     git reset --hard "$TARGET_SHA"
     deploy/ltm-reflect-state-preflight.sh
@@ -451,6 +453,19 @@ deploy_candidate() {
     candidate_image="$(canonical_image_id "$CANDIDATE_TAG")"
     # Accept only the freshly built image under the immutable candidate tag.
     record_image_tag "$CANDIDATE_TAG" || die "could not record candidate image tag"
+    # The build can outlast the earlier freshness checks. Read the result of
+    # this fetch under the host lock immediately before replacing the container.
+    git fetch origin refs/heads/main || die "could not read main before cutover"
+    live_sha="$(git rev-parse --verify FETCH_HEAD)" || die "could not resolve main before cutover"
+    [[ "$live_sha" =~ ^[0-9a-f]{40}$ ]] || die "invalid main SHA before cutover"
+    if [[ "$live_sha" != "$TARGET_SHA" ]]; then
+        if ((VERIFIED_PUSH)); then
+            SUPERSEDED_AFTER_BUILD=1
+            exit 75
+        fi
+        die "target SHA does not equal main before cutover"
+    fi
+    CUTOVER_STARTED=1
     compose_project -f "$CHECKPOINT/candidate.override.yml" up -d --no-build scrutator
     wait_for_health || die "candidate failed bounded health checks"
     verify_running_image "$candidate_image"
@@ -475,11 +490,12 @@ rollback_transaction() {
     else
         failed=1
     fi
-    if write_override "$rollback_override" "$ROLLBACK_TAG" \
+    # Keep the original container in place if Compose never started cutover.
+    if ((CUTOVER_STARTED)) && ! { write_override "$rollback_override" "$ROLLBACK_TAG" \
         && [[ -f "$PROJECT_ROOT/docker-compose.yml" ]] \
-        && compose_project -f "$rollback_override" up -d --no-build scrutator \
-        && verify_running_image "$PREVIOUS_IMAGE" \
-        && wait_for_health; then
+        && compose_project -f "$rollback_override" up -d --no-build scrutator; }; then
+        failed=1
+    elif verify_running_image "$PREVIOUS_IMAGE" && wait_for_health; then
         IMAGE_RESTORED=1
     else
         failed=1
@@ -641,6 +657,10 @@ handle_exit() {
     if ((rollback_status != 0 || timer_status != 0 || cleanup_status != 0)); then
         printf 'scrutator-deploy: FATAL: rollback or finalization cleanup failed\n' >&2
         exit 90
+    fi
+    if ((SUPERSEDED_AFTER_BUILD)); then
+        log "superseded push after build; previous state verified without cutover"
+        exit 75
     fi
     if ((VERIFIED_PUSH && original_status == 75)); then
         exit 1
