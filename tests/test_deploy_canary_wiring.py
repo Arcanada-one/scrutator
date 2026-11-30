@@ -198,14 +198,18 @@ def test_deploy_run_sections_do_not_render_credential_expressions():
 
 
 @pytest.mark.parametrize("explicit", [True, False])
-def test_post_deploy_children_receive_credentials_only_on_stdin(tmp_path, explicit):
+@pytest.mark.parametrize("allexport", [False, True])
+def test_post_deploy_children_receive_credentials_only_on_stdin(tmp_path, explicit, allexport):
     step = next(s for s in _deploy_steps() if s.get("id") == "canary")
     for name in ("mkdir", "mktemp", "python3"):
         fake = tmp_path / name
         fake.write_text("""#!/bin/bash
 set -euo pipefail
 [[ ! -v SCRUTATOR_CANARY_TOKEN && ! -v KB_OBSERVER_CLIENT_SECRET ]]
-[[ ! -v canary_token && ! -v reader_client_secret ]]
+if [[ -v canary_token || -v reader_client_secret ]]; then
+  printf 'copied credential reached child %s\n' "${0##*/}" >&2
+  exit 1
+fi
 [[ "$*" != *inert-* ]]
 case "${0##*/}" in
   mkdir|mktemp) exec "/usr/bin/${0##*/}" "$@" ;;
@@ -223,7 +227,7 @@ printf 'probe-ok\n'
 """)
         fake.chmod(0o755)
     result = subprocess.run(
-        ["/bin/bash", "-x", "-c", step["run"]],
+        ["/bin/bash", "-ex", *(["-a"] if allexport else []), "-c", step["run"]],
         env={
             "PATH": f"{tmp_path}:/usr/bin:/bin",
             "RUNNER_TEMP": str(tmp_path),

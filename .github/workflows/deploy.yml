@@ -190,6 +190,7 @@ jobs:
           KB_OBSERVER_CLIENT_SECRET: ${{ secrets.KB_OBSERVER_CLIENT_SECRET }}
         run: |
           set +x
+          set +a
           declare +x canary_token="${SCRUTATOR_CANARY_TOKEN:-}" reader_client_secret="${KB_OBSERVER_CLIENT_SECRET:-}"
           unset SCRUTATOR_CANARY_TOKEN KB_OBSERVER_CLIENT_SECRET
           set -uo pipefail
