@@ -76,7 +76,26 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read live main tip for the push
+        id: freshness
+        if: github.event_name == 'push'
+        env:
+          SCRUTATOR_PUSH_DEPLOY_ENABLED: ${{ vars.SCRUTATOR_PUSH_DEPLOY_ENABLED }}
+        run: |
+          set -euo pipefail
+          if [[ "${SCRUTATOR_PUSH_DEPLOY_ENABLED:-}" != true ]]; then
+            echo 'result=disabled' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tip=$(bash scripts/ci/scrutator-main-tip.sh)
+          if [[ "$tip" == "$GITHUB_SHA" ]]; then
+            echo 'result=current' >>"$GITHUB_OUTPUT"
+          else
+            echo 'result=superseded' >>"$GITHUB_OUTPUT"
+          fi
+
       - name: Pre-deploy host readiness
+        if: github.event_name == 'workflow_dispatch' || steps.freshness.outputs.result == 'current'
         id: preflight
         uses: Arcanada-one/datarim/.github/actions/preflight-check@2ef3dc606919c1b82c5fb440b49519f7f2a1e293  # v4.12.9
         with:
@@ -89,33 +108,55 @@ jobs:
           ops-bot-emit: "false"
 
       - name: Runner broker preflight (A2-457)
+        if: github.event_name == 'workflow_dispatch' || steps.freshness.outputs.result == 'current'
         env: { BROKER_PREFLIGHT_BIN: /usr/local/sbin/scrutator-deploy-broker }
         run: scripts/ci/runner-broker-preflight.sh
 
       - name: Deploy
         id: deploy
-        if: steps.preflight.outputs.status != 'fail'
+        if: >-
+          steps.preflight.outputs.status != 'fail' &&
+          (github.event_name == 'workflow_dispatch' || steps.freshness.outputs.result == 'current')
         env:
           SCRUTATOR_REVIEWED_DEPLOY_SURFACE_SHA: ${{ vars.SCRUTATOR_REVIEWED_DEPLOY_SURFACE_SHA }}
           SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED: ${{ vars.SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED }}
         run: |
-          # MEASURED 2026-09-19. This called the transaction script directly
-          # out of the checkout. After the service moved hosts that failed with
-          # "detected dubious ownership in repository at /srv/apps/scrutator":
-          # the production checkout is root:root and this runner is ci-runner.
-          # The authority the deploy needs did not migrate with the service —
-          # sudoers carried a deploy rule for five neighbouring services and
-          # none for this one.
-          #
-          # It now goes through the broker, which changes two things. The call
-          # carries authority via a sudoers rule naming that one path. And the
-          # script that runs is the ROOT-OWNED copy under /srv/apps/scrutator,
-          # not the one this checkout brought: a deploy script taken from the
-          # checkout would let any change to it take effect with the same push
-          # (the gh-triage precedent). A change to the transaction therefore
-          # reaches production through an ordinary deploy of the previously
-          # reviewed copy.
-          sudo -n /usr/local/sbin/scrutator-deploy-broker deploy "${GITHUB_SHA}"
+          set -euo pipefail
+          entry=/usr/local/sbin/scrutator-deploy-push
+          if [[ ! -e "$entry" && ! -L "$entry" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              echo 'result=awaiting_install' >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            tip=$(bash scripts/ci/scrutator-main-tip.sh)
+            [[ "$tip" == "$GITHUB_SHA" ]]
+            sudo -n /usr/local/sbin/scrutator-deploy-broker deploy "${GITHUB_SHA}"
+          else
+            [[ -f "$entry" && ! -L "$entry" && -x "$entry" && ! -w "$entry" ]]
+            [[ "$(stat -c '%u:%g:%a' "$entry")" == 0:0:755 ]]
+            unset SCRUTATOR_REVIEWED_DEPLOY_SURFACE_SHA
+            mode=push
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              mode=manual
+            fi
+            tip=$(bash scripts/ci/scrutator-main-tip.sh)
+            if [[ "$tip" != "$GITHUB_SHA" ]]; then
+              [[ "$mode" == push ]] || exit 1
+              echo 'result=superseded' >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if sudo -n "$entry" "$mode" "$GITHUB_SHA"; then
+              :
+            else
+              rc=$?
+              if [[ "$mode" == push && "$rc" == 75 ]]; then
+                echo 'result=superseded' >>"$GITHUB_OUTPUT"
+                exit 0
+              fi
+              exit "$rc"
+            fi
+          fi
+          echo 'result=deployed' >>"$GITHUB_OUTPUT"
 
       # AUP-GRAPH-008 rule C5: the `post` canary is required within the plan's window after the
       # deploy, and a missing one leaves the deploy paused_safe. Until A2-311 there was none, so
@@ -134,7 +175,7 @@ jobs:
       # a deploy workflow that can write to its own repository is a different trust story.
       - name: Post-deploy canary (rule C5)
         id: canary
-        if: steps.preflight.outputs.status != 'fail'
+        if: steps.deploy.outputs.result == 'deployed'
         env:
           # Read-scoped M2M token for the read probe. Absent, that probe is `not_measured` —
           # rule C3 — never green and never red. The value is never printed and never written
@@ -144,11 +185,16 @@ jobs:
           # step mints a SHORT-LIVED reader token for the existing `kb-observer` client exactly as
           # benchmark-scrutator.yml does (client_credentials, scope kb:ltm.read, resource
           # urn:arcanada:scrutator:ltm): no new long-lived credential. The token lives only in a 0600
-          # file under RUNNER_TEMP that is always removed, is masked, and reaches only the probes.
+          # file under RUNNER_TEMP that is removed after reaching the probes through stdin.
           # An explicitly set SCRUTATOR_CANARY_TOKEN still wins.
           KB_OBSERVER_CLIENT_SECRET: ${{ secrets.KB_OBSERVER_CLIENT_SECRET }}
         run: |
+          set +x
+          set +a
+          declare +x canary_token="${SCRUTATOR_CANARY_TOKEN:-}" reader_client_secret="${KB_OBSERVER_CLIENT_SECRET:-}"
+          unset SCRUTATOR_CANARY_TOKEN KB_OBSERVER_CLIENT_SECRET
           set -uo pipefail
+          umask 077
           # The producer is stdlib-only, so the host's interpreter is enough and no toolchain is
           # installed onto a production host to run it. An ABSENT interpreter is reported, never
           # skipped over: a canary that quietly does not run is the state this card is fixing.
@@ -166,57 +212,30 @@ jobs:
           # a new tools/json.py would run inside the probe without the probe changing. Isolated mode
           # drops the script directory; that is why the deploy surface lists this ONE file, not tools/.
           mkdir -p "${RUNNER_TEMP}/canary"
-          token_file="${RUNNER_TEMP}/canary/.reader.jwt"
-          trap 'rm -f "${token_file}"' EXIT
-          if [ -z "${SCRUTATOR_CANARY_TOKEN:-}" ] && [ -n "${KB_OBSERVER_CLIENT_SECRET:-}" ]; then
-            if TOKEN_FILE="${token_file}" python3 -I - <<'PY'
-          import base64
-          import json
-          import os
-          import urllib.parse
-          import urllib.request
-
-          secret = os.environ["KB_OBSERVER_CLIENT_SECRET"]
-          credentials = base64.b64encode(f"kb-observer:{secret}".encode()).decode()
-          body = urllib.parse.urlencode({
-              "grant_type": "client_credentials",
-              "scope": "kb:ltm.read",
-              "resource": "urn:arcanada:scrutator:ltm",
-          }).encode()
-          request = urllib.request.Request(
-              "https://auth.arcanada.ai/oidc/token",
-              data=body,
-              headers={
-                  "Authorization": f"Basic {credentials}",
-                  "Content-Type": "application/x-www-form-urlencoded",
-                  "User-Agent": "Arcanada-Scrutator-Deploy-Canary/1.0",
-              },
-          )
-          with urllib.request.urlopen(request, timeout=15) as response:
-              token = json.load(response).get("access_token", "")
-          if not token:
-              raise SystemExit("token endpoint returned no access_token")
-          fd = os.open(os.environ["TOKEN_FILE"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-          with os.fdopen(fd, "w", encoding="utf-8") as handle:
-              handle.write(token)
-          PY
-            then
-              SCRUTATOR_CANARY_TOKEN="$(cat "${token_file}")"
-              echo "::add-mask::${SCRUTATOR_CANARY_TOKEN}"
-              export SCRUTATOR_CANARY_TOKEN
-            else
+          token_dir="$(mktemp -d "${RUNNER_TEMP}/scrutator-reader.XXXXXXXX")" || exit 1
+          token_file="$token_dir/token"
+          trap 'rm -f "$token_file"; rmdir "$token_dir"' EXIT
+          if [[ -n "$canary_token" ]]; then
+            (set -C; printf '%s' "$canary_token" >"$token_file") || exit 1
+          elif [[ -n "$reader_client_secret" ]]; then
+            if ! (set -C; printf '%s' "$reader_client_secret" |
+                python3 -I deploy/canary/mint_reader_token.py >"$token_file"); then
               # Reported, never swallowed: without a token the authenticated probe is not_measured.
               echo "::warning title=canary::could not mint the kb-observer reader token; the authenticated probe stays not_measured (rule C3)"
             fi
           fi
-          unset KB_OBSERVER_CLIENT_SECRET
+          unset canary_token reader_client_secret
+          token_input=/dev/null
+          if [[ -f "$token_file" ]]; then
+            token_input=$token_file
+          fi
           for plan in scrutator-route-presence scrutator-production; do
             python3 -I tools/canary_probe.py \
               --plan "deploy/canary/${plan}.plan.json" \
               --phase post \
               --base-url http://127.0.0.1:8310 \
               --repo . \
-              --out "${RUNNER_TEMP}/canary/${plan}-post.json" || true
+              --token-stdin --out "${RUNNER_TEMP}/canary/${plan}-post.json" <"$token_input" || true
           done
 
       - name: Upload the canary result
@@ -277,17 +296,25 @@ jobs:
           PREFLIGHT: ${{ steps.preflight.outputs.status }}
           DEPLOYED: ${{ steps.deploy.outcome }}
           CANARY: ${{ steps.canary_verdict.outputs.verdict }}
+          PUSH_RESULT: ${{ steps.deploy.outputs.result || steps.freshness.outputs.result }}
         run: |
           set -euo pipefail
-          case "${DEPLOYED:-skipped}:${CANARY:-none}" in
-            success:passed)       level=notice  title="deploy: DEPLOYED, canary green" ;;
-            success:not_measured) level=warning title="deploy: DEPLOYED, canary partly not_measured" ;;
-            success:failed)       level=error   title="deploy: DEPLOYED, canary RED" ;;
-            success:*)            level=error   title="deploy: DEPLOYED, canary produced no verdict" ;;
-            failure:*)            level=error   title="transaction failed; resident target not inferred" ;;
-            cancelled:*)          level=error   title="deploy: INTERRUPTED (production state unknown; read the transaction outcome file)" ;;
+          case "${PUSH_RESULT:-}:${DEPLOYED:-skipped}:${CANARY:-none}" in
+            disabled:*)          level=notice  title="deploy: automatic push disabled" ;;
+            superseded:*)        level=notice  title="deploy: superseded push skipped" ;;
+            awaiting_install:*)  level=notice  title="deploy: waiting for verified push broker installation" ;;
+            *:success:passed)       level=notice  title="deploy: DEPLOYED, canary green" ;;
+            *:success:not_measured) level=warning title="deploy: DEPLOYED, canary partly not_measured" ;;
+            *:success:failed)       level=error   title="deploy: DEPLOYED, canary RED" ;;
+            *:success:*)            level=error   title="deploy: DEPLOYED, canary produced no verdict" ;;
+            *:failure:*)            level=error   title="transaction failed; resident target not inferred" ;;
+            *:cancelled:*)          level=error   title="deploy: INTERRUPTED (production state unknown; read the transaction outcome file)" ;;
             *)                    level=error   title="deploy: NOT DEPLOYED (transaction did not run; preflight=${PREFLIGHT:-unknown})" ;;
           esac
-          message="target=${GITHUB_SHA} transaction=${DEPLOYED:-skipped} canary=${CANARY:-none}"
+          transaction=${DEPLOYED:-skipped}
+          case "${PUSH_RESULT:-}" in
+            disabled|superseded|awaiting_install) transaction=$PUSH_RESULT ;;
+          esac
+          message="target=${GITHUB_SHA} transaction=$transaction canary=${CANARY:-none}"
           echo "::${level} title=${title}::${message}"
           printf '### %s\n\n\140%s\140\n' "$title" "$message" >>"$GITHUB_STEP_SUMMARY"

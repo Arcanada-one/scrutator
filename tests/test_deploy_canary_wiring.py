@@ -8,11 +8,16 @@ not_measured. If someone weakens that step, these go red.
 
 from __future__ import annotations
 
+import base64
+import importlib.util
 import json
 import re
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 import yaml
@@ -20,6 +25,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "deploy.yml"
 PLAN = ROOT / "deploy" / "canary" / "scrutator-production.plan.json"
+MINT = ROOT / "deploy" / "canary" / "mint_reader_token.py"
 
 
 def _deploy_steps():
@@ -54,9 +60,9 @@ def test_the_deploy_job_runs_the_committed_plan_after_the_deploy():
     assert "tools/canary_probe.py" in run
     assert "scrutator-production" in run and "scrutator-route-presence" in run
     assert "--phase post" in run
-    # the credential arrives through the environment and is never echoed
+    # The step owns the secret, while its child receives the token over stdin.
     assert "SCRUTATOR_CANARY_TOKEN" in json.dumps(canary.get("env", {}))
-    assert "echo" not in run.split("SCRUTATOR_CANARY_TOKEN")[-1].split("\n")[0]
+    assert "--token-stdin" in run and '<"$token_input"' in run
 
 
 def test_the_plan_the_workflow_names_exists_and_carries_the_a2_308_probe():
@@ -174,18 +180,128 @@ def test_the_canary_mints_a_short_lived_reader_token_without_leaking_it():
     canary = next(s for s in _deploy_steps() if s.get("id") == "canary")
     env, run = canary.get("env", {}), canary["run"]
     assert env.get("KB_OBSERVER_CLIENT_SECRET") == "${{ secrets.KB_OBSERVER_CLIENT_SECRET }}"
-    assert '"grant_type": "client_credentials"' in run
-    assert '"scope": "kb:ltm.read"' in run and '"resource": "urn:arcanada:scrutator:ltm"' in run
-    assert "https://auth.arcanada.ai/oidc/token" in run
-    # an explicitly configured canary token still wins over the mint
-    assert '[ -z "${SCRUTATOR_CANARY_TOKEN:-}" ]' in run
-    # 0600, exclusive create, always removed, masked, and the client secret is gone before the probes run
-    assert "os.O_EXCL, 0o600" in run
-    assert "trap 'rm -f \"${token_file}\"' EXIT" in run
-    assert 'echo "::add-mask::${SCRUTATOR_CANARY_TOKEN}"' in run
-    assert run.index("unset KB_OBSERVER_CLIENT_SECRET") < run.index("python3 -I tools/canary_probe.py")
-    # the token is never printed any other way
-    printed = [
-        ln.strip() for ln in run.splitlines() if "SCRUTATOR_CANARY_TOKEN" in ln and ("echo" in ln or "printf" in ln)
-    ]
-    assert printed == ['echo "::add-mask::${SCRUTATOR_CANARY_TOKEN}"'], printed
+    source = MINT.read_text(encoding="utf-8")
+    assert '"grant_type": "client_credentials"' in source
+    assert '"scope": "kb:ltm.read"' in source and '"resource": "urn:arcanada:scrutator:ltm"' in source
+    assert "https://auth.arcanada.ai/oidc/token" in source
+    assert '[[ -n "$canary_token" ]]' in run
+    assert "umask 077" in run and "(set -C; printf" in run
+    assert """trap 'rm -f "$token_file"; rmdir "$token_dir"' EXIT""" in run
+    assert run.splitlines()[0] == "set +x"
+
+
+def test_deploy_run_sections_do_not_render_credential_expressions():
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    for job in document["jobs"].values():
+        for step in job.get("steps", []):
+            assert "${{" not in step.get("run", ""), step["name"]
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("allexport", [False, True])
+def test_post_deploy_children_receive_credentials_only_on_stdin(tmp_path, explicit, allexport):
+    step = next(s for s in _deploy_steps() if s.get("id") == "canary")
+    for name in ("mkdir", "mktemp", "python3"):
+        fake = tmp_path / name
+        fake.write_text("""#!/bin/bash
+set -euo pipefail
+[[ ! -v SCRUTATOR_CANARY_TOKEN && ! -v KB_OBSERVER_CLIENT_SECRET ]]
+if [[ -v canary_token || -v reader_client_secret ]]; then
+  printf 'copied credential reached child %s\n' "${0##*/}" >&2
+  exit 1
+fi
+[[ "$*" != *inert-* ]]
+case "${0##*/}" in
+  mkdir|mktemp) exec "/usr/bin/${0##*/}" "$@" ;;
+esac
+token=$(cat)
+if [[ "$*" == *mint_reader_token.py* ]]; then
+  [[ "$token" == inert-client ]]
+  printf 'mint-ok\n' >&2
+  printf inert-token
+  exit 0
+fi
+[[ "$*" == *--token-stdin* ]]
+[[ "$token" == inert-token ]]
+printf 'probe-ok\n'
+""")
+        fake.chmod(0o755)
+    result = subprocess.run(
+        ["/bin/bash", "-ex", *(["-a"] if allexport else []), "-c", step["run"]],
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "RUNNER_TEMP": str(tmp_path),
+            "SCRUTATOR_CANARY_TOKEN": "inert-token" if explicit else "",
+            "KB_OBSERVER_CLIENT_SECRET": "inert-client",
+            "canary_token": "overwritten-exported-value",
+            "reader_client_secret": "overwritten-exported-value",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "probe-ok\nprobe-ok\n"
+    assert ("mint-ok" in result.stderr) is not explicit
+    assert "inert-" not in result.stderr
+    assert list(tmp_path.glob("scrutator-reader.*")) == []
+
+
+@pytest.mark.parametrize("client", ["mint", "probe"])
+def test_credential_clients_refuse_cross_origin_302(monkeypatch, client):
+    starts, destinations = [], []
+
+    class Destination(BaseHTTPRequestHandler):
+        def do_GET(self):
+            destinations.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Destination) as destination:
+
+        class Redirect(BaseHTTPRequestHandler):
+            def do_GET(self):
+                starts.append(self.headers.get("Authorization"))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{destination.server_port}/target")
+                self.end_headers()
+
+            do_POST = do_GET
+
+            def log_message(self, *_args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Redirect) as source:
+            threads = [threading.Thread(target=server.serve_forever) for server in (source, destination)]
+            for thread in threads:
+                thread.start()
+            try:
+                url = f"http://127.0.0.1:{source.server_port}"
+                path = MINT if client == "mint" else ROOT / "tools" / "canary_probe.py"
+                module_spec = importlib.util.spec_from_file_location(path.stem, path)
+                module = importlib.util.module_from_spec(module_spec)
+                module_spec.loader.exec_module(module)
+                if client == "mint":
+                    monkeypatch.setattr(module, "TOKEN_URL", url)
+                    with pytest.raises(HTTPError) as caught:
+                        module.mint("inert-client")
+                    assert caught.value.code == 302
+                    assert starts == ["Basic " + base64.b64encode(b"kb-observer:inert-client").decode()]
+                else:
+                    probe = {
+                        "id": "credentialed",
+                        "path": "/",
+                        "auth": "bearer",
+                        "expect": {"status_in": [200], "json_has": ["id"]},
+                    }
+                    result = module.probe(url, probe, "inert-token", 2)
+                    assert result["status"] == 302 and result["outcome"] == "failed"
+                    assert starts == ["Bearer inert-token"]
+                assert destinations == []
+            finally:
+                for server, thread in zip((source, destination), threads, strict=True):
+                    server.shutdown()
+                    thread.join()
