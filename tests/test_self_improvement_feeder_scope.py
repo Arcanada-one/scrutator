@@ -79,6 +79,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # `mail-arcana`; the arcanada-workspace mirror declares it in the paired change; no --runtime-only-namespace is needed.
 # `collective-mailbox` (2026-11-19) is the same kind: Projects/Collective-Mailbox/ routes to it;
 # the arcanada-workspace mirror declares it in the paired change.
+# `custodium-arcana` (2026-12-06, Muneral 8c95b307) is the same kind: Projects/Custodium Arcana/ routes to it;
+# the arcanada-workspace mirror declares it in the paired change.
 # `contracts`, `integrations`, `universal-program` (2026-11-06, Muneral b435) are the RUNTIME-ONLY kind, like
 # `kc2-store`: the program lane indexes them (kb-program-reconcile-run.sh); they are not in the core
 # authoritative-namespaces mirror. After PR1830 the program runner expects them; natural tick
@@ -108,6 +110,7 @@ FEEDER_APPENDED_SCOPES = (
     "road-mapmd",
     "mail-arcana",
     "collective-mailbox",
+    "custodium-arcana",
 )
 
 
@@ -140,7 +143,8 @@ def test_compose_appends_only_reviewed_skills_proof_scopes():
         "${SCRUTATOR_FEEDER_NAMESPACES:-},self-improvement,arcanada-design-system,skills,talomnia,"
         "kc2-store,governance,decisions,lessons,research,history-datarim,unreviewed,"
         "collective,contract-place,conversion-arcana,prime-agent,doclab-arcana,"
-        "contracts,integrations,universal-program,knowledge-contract,road-mapmd,mail-arcana,collective-mailbox"
+        "contracts,integrations,universal-program,knowledge-contract,road-mapmd,mail-arcana,"
+        "collective-mailbox,custodium-arcana"
     )
     assert environment["SCRUTATOR_ROLLBACK_NAMESPACES"] == ("${SCRUTATOR_ROLLBACK_NAMESPACES:-},skills")
     assert "SCRUTATOR_CAPABILITY_PROJECTION_TOKEN" not in environment
