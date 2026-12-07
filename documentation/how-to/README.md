@@ -12,3 +12,4 @@ How-to guides are task-oriented operating procedures.
   the report command and the limits.
 - [Install and roll back a muneral-kb-sync release](muneral-kb-sync-release.md) — the sealed-release installer, what it refuses,
   the rollback target and the start-limit relation.
+- [Exercise FI10 namespaces (`fi10-public` / `fi10-private`)](fi10-namespaces.md) — namespace ACL, generation readback, and withdrawal purge without enabling live Feeder grants.

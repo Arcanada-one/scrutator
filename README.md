@@ -2,7 +2,11 @@
 
 > **One human life matters**
 
-**Scrutator** (Latin: *scrutator* — "one who thoroughly investigates, searches, gets to the essence") — the foundational Knowledge Retrieval & Meaning Engine for the [Arcanada Ecosystem](https://arcanada.ai).
+**Scrutator** (Latin: *scrutator* — "one who thoroughly investigates, searches, gets to the essence") — the foundational Knowledge Retrieval & Meaning Engine for the [Arcanada Ecosystem](https://arcanada.ai/en/ecosystem/scrutator).
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](pyproject.toml)
+[![Product Page](https://img.shields.io/badge/arcanada.ai-Scrutator-00c2a8)](https://arcanada.ai/en/ecosystem/scrutator)
 
 ## Etymology
 
@@ -61,11 +65,14 @@ The name comes from the Latin *scrutator* — "one who thoroughly investigates."
 
 | Component | Description |
 |-----------|-------------|
-| **Embedding Engine** | BGE-M3: dense (1024d) + sparse + ColBERT, fp16 optimization |
-| **Chunking Engine** | Adaptive multi-strategy: MD header-based, semantic fallback, parent-child |
-| **Hybrid Search** | Dense vectors + PostgreSQL FTS → Reciprocal Rank Fusion (RRF) |
-| **Dreaming Module** | Periodic knowledge systematization via Agent Dreamer integration |
-| **Multi-Namespace** | Hierarchical: namespace → project → stream, cross-namespace graph edges |
+| **Embedding Engine** | BGE-M3: dense (1024d) + sparse + ColBERT multi-vector, fp16 optimization |
+| **Chunking Engine** | Adaptive multi-strategy: Markdown header-aware, semantic fallback, normalized section metadata |
+| **Hybrid Search & Rerank** | Dense vectors + PostgreSQL FTS → Reciprocal Rank Fusion (RRF), plus opt-in ColBERT MaxSim reranker with frozen `Citation` contract |
+| **Hierarchical Navigation** | Document outline (`GET /v1/navigate/outline`), section context (`GET /v1/navigate/section`), and `group_by` folding on `/v1/search` |
+| **Exact Fetch-by-ID** | `POST /v1/fetch` returning full documents or bounded ranges with ingest-bound SHA-256 `content_hash` |
+| **Temporal & LTM Layer** | `entity_events` (`as_of` / `time_range`), reflection pipeline, and per-class recall@5 regression gate |
+| **Multi-Namespace Access Control** | Tenant-scoped namespaces (`namespace → project → stream`), capability tokens, and access logging |
+| **Index Freshness & Dreaming** | Read-only staleness detection (`index_freshness`) and periodic knowledge systematization via Agent Dreamer |
 
 ## Tech Stack
 
@@ -243,19 +250,31 @@ ruff format --check src/ tests/ benchmark/scrutator/harness.py benchmark/scrutat
 
 > **Note:** Full server deployment requires access to the Arcanada Tailscale mesh and the Arcana-KB PostgreSQL instance.
 
+## Documentation
+
+Documentation follows the [Diátaxis](https://diataxis.fr/) framework under [`documentation/`](documentation/README.md):
+
+- **Tutorials:** [`documentation/tutorials/`](documentation/tutorials/README.md) — getting started locally without production mesh access.
+- **How-to Guides:** [`documentation/how-to/`](documentation/how-to/README.md) — LTM reflection, known-fix recall, capability token rotation, access logs, FI10 namespaces, and release installation.
+- **Reference:** [`documentation/reference/`](documentation/reference/README.md) — [API routes](documentation/reference/api.md), [hierarchical navigation](documentation/reference/navigation.md), and [generation selection](documentation/reference/kc-generation-selection.md).
+- **Explanation:** [`documentation/explanation/`](documentation/explanation/README.md) — [architecture](documentation/explanation/architecture.md), [exact evidence receiving](documentation/explanation/kc2-exact-evidence-receiving.md), and [skill ingest trust boundary](documentation/explanation/skill-ingest-trust-boundary.md).
+- **Agent Guidance:** [`AGENTS.md`](AGENTS.md) — conventions, contracts, and CI/CD rules for AI agents and contributors.
+
 ## Project Status
 
-Scrutator 0.3.0 is deployed on Arcana-KB as a Tailscale-only service. The main branch deploys through GitHub Actions, and the deployment workflow verifies the reviewed SHA before running the transactional update and health check. See the [architecture explanation](documentation/explanation/architecture.md) and [API reference](documentation/reference/api.md).
+Scrutator 0.3.0 is live in production for the [Arcanada Ecosystem](https://arcanada.ai/en/ecosystem/scrutator) as a Tailscale-only service. The `main` branch deploys through GitHub Actions, verifying the reviewed SHA before running the transactional update and health check.
 
 **Roadmap:**
-- [x] Hybrid dense, sparse, and full-text retrieval
-- [x] Namespace-scoped indexing, navigation, exact fetch, graph, memory, and LTM routes
-- [x] Transactional main-branch deployment with rollback and health verification
-- [ ] Public product website and tutorials
+- [x] Hybrid dense, sparse, and full-text retrieval with RRF and opt-in ColBERT reranking
+- [x] Namespace-scoped indexing, hierarchical navigation, exact fetch-by-id, graph, memory, and temporal LTM routes
+- [x] Read-only index freshness detection and per-class recall@5 regression gate
+- [x] Transactional `main`-branch deployment with rollback and health verification
+- [x] Public product page on [arcanada.ai/en/ecosystem/scrutator](https://arcanada.ai/en/ecosystem/scrutator)
+- [ ] Automated embedding-service failover and autonomous freshness re-indexing
 
 ## Part of the Arcanada Ecosystem
 
-Scrutator is the search foundation for the entire [Arcanada](https://arcanada.ai) ecosystem. Without quality retrieval, no agent can effectively work with accumulated knowledge.
+Scrutator is the search foundation for the entire [Arcanada](https://arcanada.ai/en/ecosystem/scrutator) ecosystem. Without quality retrieval, no agent can effectively work with accumulated knowledge.
 
 ## License
 

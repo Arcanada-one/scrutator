@@ -24,7 +24,7 @@ duplicate rows, no data loss. Per-chunk failures are logged and skipped so one
 bad LLM response cannot abort the whole backfill.
 
 Background: LTM-0014 (backlog) — "Scrutator LTM — Production backfill 1148
-chunks с TEMPR". Blocked on LTM-0015 (`_resolve_entity` priority fix,
+chunks with TEMPR". Blocked on LTM-0015 (`_resolve_entity` priority fix,
 archived 2026-04-29, `Arcanada-one/scrutator@3c393e1`) — now unblocked.
 NOT executed against production by this task; see PR description.
 """
