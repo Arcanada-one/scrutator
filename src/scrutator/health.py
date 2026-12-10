@@ -1,7 +1,8 @@
 """Health check endpoint + API routers — minimal FastAPI app."""
 
+import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -37,7 +38,7 @@ from scrutator.capability_projection import (
 from scrutator.chunker.engine import chunk_document
 from scrutator.chunker.models import ChunkRequest, ChunkResponse
 from scrutator.config import settings
-from scrutator.db.connection import apply_schema, close_pool, get_pool
+from scrutator.db.connection import apply_schema, backfill_missing_section_provenance, close_pool, get_pool
 from scrutator.db.models import (
     INDEX_BATCH_MAX_DOCUMENT_BYTES,
     INDEX_BATCH_MAX_REQUEST_BYTES,
@@ -112,12 +113,18 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: connect to DB and apply schema. Shutdown: close pool."""
+    backfill_task: asyncio.Task[int] | None = None
     try:
         await get_pool()
         await apply_schema()
+        backfill_task = asyncio.create_task(backfill_missing_section_provenance())
     except Exception:
         pass  # DB optional — chunking works without it
     yield
+    if backfill_task is not None and not backfill_task.done():
+        backfill_task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await backfill_task
     await close_embedding_client()
     await close_pool()
 

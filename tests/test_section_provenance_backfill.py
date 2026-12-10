@@ -18,7 +18,7 @@ class _FakeConn:
         self.updates: list[tuple[str, str]] = []
 
     async def fetch(self, query: str, *args):
-        if "SELECT DISTINCT" in query:
+        if "GROUP BY" in query:
             seen: set[tuple[int, str, str]] = set()
             out = []
             for r in self.rows:

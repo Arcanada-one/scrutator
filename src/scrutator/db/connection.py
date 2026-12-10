@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,6 +15,7 @@ from pgvector.asyncpg import register_vector
 from scrutator.chunker.splitters import compute_doc_id
 from scrutator.config import settings
 
+logger = logging.getLogger(__name__)
 _pool: asyncpg.Pool | None = None
 _SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
@@ -51,16 +53,19 @@ async def _backfill_missing_section_provenance(conn: asyncpg.Connection) -> int:
 
     Reuses any existing sibling chunk stamp or exact-bytes row first; only falls back to
     hashing the ordered chunk reassembly when no stamp exists on any chunk of the document.
+    Processes most recently indexed documents first.
     """
     missing_docs = await conn.fetch(
         """
-        SELECT DISTINCT c.namespace_id, n.name AS namespace, c.source_path
+        SELECT c.namespace_id, n.name AS namespace, c.source_path, MAX(c.indexed_at) AS latest_indexed_at
         FROM chunks c
         JOIN namespaces n ON n.id = c.namespace_id
         WHERE c.metadata->'section' IS NULL
            OR c.metadata->'section' = 'null'::jsonb
            OR COALESCE(c.metadata->'section'->>'doc_id', '') = ''
            OR COALESCE(c.metadata->'section'->>'doc_content_hash', '') = ''
+        GROUP BY c.namespace_id, n.name, c.source_path
+        ORDER BY latest_indexed_at DESC NULLS LAST
         """
     )
     if not missing_docs:
@@ -134,6 +139,17 @@ async def _backfill_missing_section_provenance(conn: asyncpg.Connection) -> int:
     return updated
 
 
+async def backfill_missing_section_provenance() -> int:
+    """Run section provenance backfill on a pooled connection without blocking app startup."""
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            return await _backfill_missing_section_provenance(conn)
+    except Exception:
+        logger.warning("background section provenance backfill skipped", exc_info=True)
+        return 0
+
+
 async def apply_schema() -> None:
     """Apply database schema (idempotent — uses IF NOT EXISTS)."""
     pool = await get_pool()
@@ -141,7 +157,6 @@ async def apply_schema() -> None:
     async with pool.acquire() as conn:
         await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
         await conn.execute(sql)
-        await _backfill_missing_section_provenance(conn)
 
 
 @asynccontextmanager
