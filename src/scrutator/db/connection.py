@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,6 +11,7 @@ from pathlib import Path
 import asyncpg
 from pgvector.asyncpg import register_vector
 
+from scrutator.chunker.splitters import compute_doc_id
 from scrutator.config import settings
 
 _pool: asyncpg.Pool | None = None
@@ -41,6 +44,96 @@ async def close_pool() -> None:
         _pool = None
 
 
+async def _backfill_missing_section_provenance(conn: asyncpg.Connection) -> int:
+    """Idempotently stamp minimal `{doc_id, doc_content_hash}` on legacy chunks whose
+    `metadata.section` is null or lacks `doc_id`/`doc_content_hash` (e.g. heading-less
+    markdown documents indexed before `_fallback_section` was generalized).
+
+    Reuses any existing sibling chunk stamp or exact-bytes row first; only falls back to
+    hashing the ordered chunk reassembly when no stamp exists on any chunk of the document.
+    """
+    missing_docs = await conn.fetch(
+        """
+        SELECT DISTINCT c.namespace_id, n.name AS namespace, c.source_path
+        FROM chunks c
+        JOIN namespaces n ON n.id = c.namespace_id
+        WHERE c.metadata->'section' IS NULL
+           OR c.metadata->'section' = 'null'::jsonb
+           OR COALESCE(c.metadata->'section'->>'doc_id', '') = ''
+           OR COALESCE(c.metadata->'section'->>'doc_content_hash', '') = ''
+        """
+    )
+    if not missing_docs:
+        return 0
+
+    updated = 0
+    for doc in missing_docs:
+        namespace_id = doc["namespace_id"]
+        namespace = doc["namespace"]
+        source_path = doc["source_path"]
+        rows = await conn.fetch(
+            """
+            SELECT id, chunk_index, content, metadata
+            FROM chunks
+            WHERE namespace_id = $1 AND source_path = $2
+            ORDER BY chunk_index
+            """,
+            namespace_id,
+            source_path,
+        )
+        if not rows:
+            continue
+
+        parsed: list[tuple[object, dict]] = []
+        existing_hash = ""
+        for row in rows:
+            raw_meta = row["metadata"]
+            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})
+            sec = meta.get("section")
+            if isinstance(sec, dict) and not existing_hash:
+                existing_hash = sec.get("doc_content_hash") or ""
+            parsed.append((row["id"], meta))
+
+        doc_id = compute_doc_id(namespace, source_path)
+        doc_content_hash = existing_hash
+        if not doc_content_hash:
+            exact_row = await conn.fetchrow(
+                """
+                SELECT content_hash FROM evidence_documents
+                WHERE namespace_id = $1 AND source_path = $2
+                UNION ALL
+                SELECT content_hash FROM source_documents
+                WHERE namespace_id = $1 AND source_path = $2
+                LIMIT 1
+                """,
+                namespace_id,
+                source_path,
+            )
+            if exact_row and exact_row["content_hash"]:
+                doc_content_hash = exact_row["content_hash"]
+            else:
+                full_content = "".join(r["content"] for r in rows)
+                doc_content_hash = "sha256:" + hashlib.sha256(full_content.encode()).hexdigest()
+
+        for chunk_id, meta in parsed:
+            sec = meta.get("section")
+            if isinstance(sec, dict) and sec.get("doc_id") and sec.get("doc_content_hash"):
+                continue
+            new_sec = dict(sec) if isinstance(sec, dict) else {}
+            if not new_sec.get("doc_id"):
+                new_sec["doc_id"] = doc_id
+            if not new_sec.get("doc_content_hash"):
+                new_sec["doc_content_hash"] = doc_content_hash
+            meta["section"] = new_sec
+            await conn.execute(
+                "UPDATE chunks SET metadata = $1::jsonb WHERE id = $2",
+                json.dumps(meta),
+                chunk_id,
+            )
+            updated += 1
+    return updated
+
+
 async def apply_schema() -> None:
     """Apply database schema (idempotent — uses IF NOT EXISTS)."""
     pool = await get_pool()
@@ -48,6 +141,7 @@ async def apply_schema() -> None:
     async with pool.acquire() as conn:
         await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
         await conn.execute(sql)
+        await _backfill_missing_section_provenance(conn)
 
 
 @asynccontextmanager

@@ -359,9 +359,10 @@ class TestIndexer:
             assert metadata["section"]["doc_id"] == compute_doc_id("arcanada", "wiki/x.md")
 
     @pytest.mark.asyncio
-    async def test_index_document_non_markdown_section_none(self):
-        """SRCH-0021: non-markdown chunks get section=None explicitly (no doc structure)."""
-        from scrutator.search.indexer import index_document
+    async def test_index_document_non_markdown_minimal_provenance_section(self):
+        """Non-markdown chunks have no heading structure but still carry doc_id and doc_content_hash."""
+        from scrutator.chunker.splitters import compute_doc_id
+        from scrutator.search.indexer import compute_doc_content_hash, index_document
 
         with (
             patch("scrutator.search.indexer.embed_texts", new_callable=AsyncMock) as mock_embed,
@@ -379,9 +380,50 @@ class TestIndexer:
 
             mock_replace.side_effect = _capture
 
-            await index_document(content="plain text, no headers", source_path="note.txt", namespace="arcanada")
+            body = "plain text, no headers"
+            await index_document(content=body, source_path="note.txt", namespace="arcanada")
 
-            assert _capture.seen[0]["metadata"]["section"] is None
+            section = _capture.seen[0]["metadata"]["section"]
+            assert section == {
+                "doc_id": compute_doc_id("arcanada", "note.txt"),
+                "doc_content_hash": compute_doc_content_hash(body),
+            }
+            assert "section_key" not in section
+            assert "heading_path" not in section
+
+    @pytest.mark.asyncio
+    async def test_index_document_headingless_markdown_stamps_doc_provenance(self):
+        """Heading-less / frontmatter-only markdown (e.g. roadmap P1.md) stamps doc_id and doc_content_hash."""
+        from scrutator.chunker.splitters import compute_doc_id
+        from scrutator.search.indexer import compute_doc_content_hash, index_document
+
+        body = "---\nstage_id: P1\nrevision: 5\ntitle_en: Public foundation\n---\n"
+        with (
+            patch("scrutator.search.indexer.embed_texts", new_callable=AsyncMock) as mock_embed,
+            patch("scrutator.search.indexer.embed_sparse", new_callable=AsyncMock) as mock_sparse,
+            patch("scrutator.search.indexer.upsert_namespace", new_callable=AsyncMock) as mock_ns,
+            patch("scrutator.search.indexer.replace_source_chunks_atomic", new_callable=AsyncMock) as mock_replace,
+        ):
+            mock_embed.return_value = [[0.1] * 1024]
+            mock_sparse.return_value = [{"1": 0.1}]
+            mock_ns.return_value = 1
+
+            async def _capture(chunk_dicts, *_args, **_kwargs):
+                _capture.seen = chunk_dicts
+                return len(chunk_dicts)
+
+            mock_replace.side_effect = _capture
+
+            source_path = "Projects/Talomnia/code/talomnia-knowledge/site-content/roadmap/P1.md"
+            await index_document(content=body, source_path=source_path, namespace="talomnia", source_type="markdown")
+
+            assert len(_capture.seen) >= 1
+            expected = {
+                "doc_id": compute_doc_id("talomnia", source_path),
+                "doc_content_hash": compute_doc_content_hash(body),
+            }
+            for chunk in _capture.seen:
+                assert chunk["metadata"]["section"] == expected
 
     @pytest.mark.asyncio
     async def test_index_without_project(self):

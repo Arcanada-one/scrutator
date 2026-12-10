@@ -183,7 +183,11 @@ async def build_section_context(chunk_id: str, allowed_namespace_ids: frozenset[
             seen_children.add(key)
             children.append(SectionBreadcrumb(title=_title(sec, key), section_key=key, depth=depth))
 
-    self_chunk_ids = [row.chunk_id for row, sec in rows_sections if sec.get("section_key") == self_key]
+    self_chunk_ids = [
+        row.chunk_id
+        for row, sec in rows_sections
+        if sec.get("section_key", "/".join(sec.get("anchor_path") or ["root"])) == self_key
+    ]
 
     return SectionContext(
         chunk_id=chunk_id,

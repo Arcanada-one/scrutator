@@ -1024,16 +1024,15 @@ def _chunk_dicts(
     # skills, ``injection_content`` is the already validated canonical projection and any strong
     # signal was rejected before chunking. Evidence retains the original non-blocking label.
     injection = scan_injection(injection_content if injection_content is not None else full_content)
-    # ARAS-0057: JSON skill plans have no markdown headings, so the chunker emits
-    # section=None. Stamp a minimal provenance dict so every skills chunk carries
-    # nonempty doc_id and doc_content_hash — required by the search projection and
-    # fetch-by-doc_id resolution.
-    _fallback_section: dict[str, str] | None = None
-    if skill_metadata is not None:
-        _fallback_section = {
-            "doc_id": compute_doc_id(namespace, source_path),
-            "doc_content_hash": doc_content_hash,
-        }
+    # SRCH-0038 / ARAS-0057: chunks without markdown headings (JSON skill plans,
+    # frontmatter-only/heading-less markdown, preambles, or plain text) emit
+    # section=None from the chunker. Always stamp a minimal provenance dict so
+    # every indexed chunk carries nonempty doc_id and doc_content_hash — required
+    # by SearchHit provenance and fetch-by-source_id resolution.
+    _fallback_section: dict[str, str] = {
+        "doc_id": compute_doc_id(namespace, source_path),
+        "doc_content_hash": doc_content_hash,
+    }
 
     return [
         {
