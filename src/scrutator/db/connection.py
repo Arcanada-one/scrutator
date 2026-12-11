@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -46,14 +45,32 @@ async def close_pool() -> None:
         _pool = None
 
 
-async def _backfill_missing_section_provenance(conn: asyncpg.Connection) -> int:
-    """Idempotently stamp minimal `{doc_id, doc_content_hash}` on legacy chunks whose
-    `metadata.section` is null or lacks `doc_id`/`doc_content_hash` (e.g. heading-less
-    markdown documents indexed before `_fallback_section` was generalized).
+_EXACT_SOURCE_WITNESS_SQL = """
+    SELECT content_hash FROM evidence_documents
+    WHERE namespace_id = $1 AND source_path = $2
+    UNION ALL
+    SELECT content_hash FROM source_documents
+    WHERE namespace_id = $1 AND source_path = $2
+    LIMIT 1
+"""
 
-    Reuses any existing sibling chunk stamp or exact-bytes row first; only falls back to
-    hashing the ordered chunk reassembly when no stamp exists on any chunk of the document.
-    Processes most recently indexed documents first.
+
+def _load_meta(raw_meta: object) -> dict:
+    return json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})
+
+
+async def _backfill_missing_section_provenance(conn: asyncpg.Connection) -> int:
+    """Idempotently stamp minimal section provenance on legacy chunks whose `metadata.section`
+    is null or lacks `doc_id`/`doc_content_hash`.
+
+    `doc_id` (stable namespace/source-path identity) is always stamped. `doc_content_hash` is the digest
+    of the original source bytes and is stamped only from a trustworthy witness: a sibling chunk that already
+    carries the ingest-bound value, or an exact-source row. Otherwise it stays unknown (absent); a digest of
+    reassembled chunk text is never written, because chunk overlap and whitespace loss make it differ from
+    the source digest. Unknown hashes are restored through the authorized reindex route.
+    Rows already stamped by the retired reconstruction fallback are not rewritten here: they cannot be told
+    apart from correct ingest stamps of losslessly chunked documents without an exact-source row, so their
+    reconciliation is a separate, measured step. Most recently indexed first.
     """
     missing_docs = await conn.fetch(
         """
@@ -68,8 +85,6 @@ async def _backfill_missing_section_provenance(conn: asyncpg.Connection) -> int:
         ORDER BY latest_indexed_at DESC NULLS LAST
         """
     )
-    if not missing_docs:
-        return 0
 
     updated = 0
     for doc in missing_docs:
@@ -92,8 +107,7 @@ async def _backfill_missing_section_provenance(conn: asyncpg.Connection) -> int:
         parsed: list[tuple[object, dict]] = []
         existing_hash = ""
         for row in rows:
-            raw_meta = row["metadata"]
-            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})
+            meta = _load_meta(row["metadata"])
             sec = meta.get("section")
             if isinstance(sec, dict) and not existing_hash:
                 existing_hash = sec.get("doc_content_hash") or ""
@@ -102,33 +116,20 @@ async def _backfill_missing_section_provenance(conn: asyncpg.Connection) -> int:
         doc_id = compute_doc_id(namespace, source_path)
         doc_content_hash = existing_hash
         if not doc_content_hash:
-            exact_row = await conn.fetchrow(
-                """
-                SELECT content_hash FROM evidence_documents
-                WHERE namespace_id = $1 AND source_path = $2
-                UNION ALL
-                SELECT content_hash FROM source_documents
-                WHERE namespace_id = $1 AND source_path = $2
-                LIMIT 1
-                """,
-                namespace_id,
-                source_path,
-            )
+            exact_row = await conn.fetchrow(_EXACT_SOURCE_WITNESS_SQL, namespace_id, source_path)
             if exact_row and exact_row["content_hash"]:
                 doc_content_hash = exact_row["content_hash"]
-            else:
-                full_content = "".join(r["content"] for r in rows)
-                doc_content_hash = "sha256:" + hashlib.sha256(full_content.encode()).hexdigest()
+            # else: no trustworthy original-source witness; leave doc_content_hash unknown.
 
         for chunk_id, meta in parsed:
             sec = meta.get("section")
-            if isinstance(sec, dict) and sec.get("doc_id") and sec.get("doc_content_hash"):
-                continue
             new_sec = dict(sec) if isinstance(sec, dict) else {}
             if not new_sec.get("doc_id"):
                 new_sec["doc_id"] = doc_id
-            if not new_sec.get("doc_content_hash"):
+            if not new_sec.get("doc_content_hash") and doc_content_hash:
                 new_sec["doc_content_hash"] = doc_content_hash
+            if new_sec == sec:
+                continue
             meta["section"] = new_sec
             await conn.execute(
                 "UPDATE chunks SET metadata = $1::jsonb WHERE id = $2",

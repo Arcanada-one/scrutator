@@ -55,47 +55,60 @@ class _FakeConn:
                 r["metadata"] = json.loads(meta_json)
 
 
+def _chunk(cid, idx, content, section, path="Projects/Talomnia/code/x/P1.md"):
+    return {
+        "id": cid,
+        "namespace_id": 7,
+        "namespace": "talomnia",
+        "source_path": path,
+        "chunk_index": idx,
+        "content": content,
+        "metadata": {"section": section, "heading_hierarchy": []},
+    }
+
+
 @pytest.mark.asyncio
-async def test_backfill_headingless_markdown_doc_and_idempotency():
-    source_path = "Projects/Talomnia/code/talomnia-knowledge/site-content/roadmap/P1.md"
-    part0 = "---\nstage_id: P1\n"
-    part1 = "revision: 5\n---\n"
-    expected_hash = "sha256:" + hashlib.sha256((part0 + part1).encode()).hexdigest()
-    expected_doc_id = compute_doc_id("talomnia", source_path)
+async def test_backfill_lossy_overlap_without_source_witness_leaves_hash_unknown():
+    source_path = "Projects/Talomnia/code/x/P1.md"
+    # Overlapping chunks: the reassembly differs from any source that produced them.
+    conn = _FakeConn([_chunk("c0", 0, "alpha beta gamma", None), _chunk("c1", 1, "gamma delta", None)])
+    reconstruction = "sha256:" + hashlib.sha256(b"alpha beta gammagamma delta").hexdigest()
 
-    conn = _FakeConn(
-        [
-            {
-                "id": "c0",
-                "namespace_id": 7,
-                "namespace": "talomnia",
-                "source_path": source_path,
-                "chunk_index": 0,
-                "content": part0,
-                "metadata": {"section": None, "heading_hierarchy": []},
-            },
-            {
-                "id": "c1",
-                "namespace_id": 7,
-                "namespace": "talomnia",
-                "source_path": source_path,
-                "chunk_index": 1,
-                "content": part1,
-                "metadata": {"section": None, "heading_hierarchy": []},
-            },
-        ]
-    )
-
-    updated = await _backfill_missing_section_provenance(conn)
-    assert updated == 2
+    assert await _backfill_missing_section_provenance(conn) == 2
     for row in conn.rows:
-        assert row["metadata"]["section"] == {
-            "doc_id": expected_doc_id,
-            "doc_content_hash": expected_hash,
-        }
+        assert row["metadata"]["section"] == {"doc_id": compute_doc_id("talomnia", source_path)}
+        assert "doc_content_hash" not in row["metadata"]["section"]
+        assert reconstruction not in json.dumps(row["metadata"])
 
-    # Second pass is a complete no-op.
+    # Second pass is a complete no-op (identity-only rows are not rewritten).
     assert await _backfill_missing_section_provenance(conn) == 0
+    assert len(conn.updates) == 2
+
+
+@pytest.mark.asyncio
+async def test_backfill_uses_exact_source_witness_when_present():
+    exact = "sha256:" + "b" * 64
+    conn = _FakeConn([_chunk("c0", 0, "alpha", None), _chunk("c1", 1, "beta", None)], exact_hash=exact)
+
+    assert await _backfill_missing_section_provenance(conn) == 2
+    for row in conn.rows:
+        assert row["metadata"]["section"]["doc_content_hash"] == exact
+    assert await _backfill_missing_section_provenance(conn) == 0
+
+
+@pytest.mark.asyncio
+async def test_backfill_does_not_rewrite_existing_complete_stamps():
+    # Rows that already carry doc_id and doc_content_hash are left as they are, including any value the
+    # retired reconstruction fallback wrote: such values cannot be told apart from a correct ingest stamp
+    # of a losslessly chunked document whose exact-source row is absent, so they are reconciled separately.
+    path = "Projects/Talomnia/code/x/P1.md"
+    h = "sha256:" + hashlib.sha256(b"alphabeta").hexdigest()
+    sec = {"doc_id": compute_doc_id("talomnia", path), "doc_content_hash": h}
+    conn = _FakeConn([_chunk("c0", 0, "alpha", dict(sec)), _chunk("c1", 1, "beta", dict(sec))])
+
+    assert await _backfill_missing_section_provenance(conn) == 0
+    assert conn.updates == []
+    assert [r["metadata"]["section"] for r in conn.rows] == [sec, sec]
 
 
 @pytest.mark.asyncio
