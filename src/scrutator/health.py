@@ -79,6 +79,7 @@ from scrutator.db.models import (
 from scrutator.db.repository import (
     delete_by_source,
     delete_edges_by_creator,
+    get_chunks_by_package_id,
     get_chunks_by_source_path,
     get_edges_for_chunk,
     get_metrics_counts,
@@ -668,13 +669,28 @@ async def navigate_section(
 
 @app.get("/v1/chunks", response_model=list[ChunkLookupResult])
 async def get_chunks(
-    source_path: str,
+    source_path: str | None = None,
     namespace: str | None = None,
+    package_id: str | None = None,
     ctx: TenantContext = Depends(require_tenant_context),
 ) -> list[ChunkLookupResult]:
+    clean_source_path = source_path.strip() if source_path and source_path.strip() else None
+    clean_package_id = package_id.strip() if package_id and package_id.strip() else None
+    if clean_source_path is None and clean_package_id is None:
+        raise HTTPException(
+            status_code=422,
+            detail="At least one of source_path or package_id is required",
+        )
     namespace_id = await resolve_namespace_selector(ctx, namespace)
     try:
-        return await get_chunks_by_source_path(source_path, namespace_id)
+        if clean_package_id is not None:
+            return await get_chunks_by_package_id(
+                clean_package_id,
+                namespace_id=namespace_id,
+                source_path=clean_source_path,
+            )
+        assert clean_source_path is not None
+        return await get_chunks_by_source_path(clean_source_path, namespace_id)
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"Chunk lookup failed: {e}") from e
 

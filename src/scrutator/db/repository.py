@@ -1548,6 +1548,36 @@ async def get_chunks_by_source_path(
     return results
 
 
+async def get_chunks_by_package_id(
+    package_id: str,
+    namespace_id: int | None = None,
+    source_path: str | None = None,
+) -> list[ChunkLookupResult]:
+    """Lookup chunks by metadata->>'package_id' (and optional namespace_id / source_path)."""
+    conditions = ["metadata->>'package_id' = $1"]
+    params: list[Any] = [package_id]
+    if namespace_id is not None:
+        params.append(namespace_id)
+        conditions.append(f"namespace_id = ${len(params)}")
+    if source_path is not None:
+        params.append(source_path)
+        conditions.append(f"source_path = ${len(params)}")
+    where_clause = " AND ".join(conditions)
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT id::text AS chunk_id, chunk_index, source_type, source_path,
+                   LEFT(content, 200) AS content_preview, metadata
+            FROM chunks
+            WHERE {where_clause}
+            ORDER BY source_path, chunk_index
+            """,
+            *params,
+        )
+    return [_row_to_chunk_lookup(row) for row in rows]
+
+
 def _row_to_chunk_lookup(row: Any) -> ChunkLookupResult:
     meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
     return ChunkLookupResult(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Literal
 from uuid import UUID
@@ -586,6 +587,23 @@ BOOK_PACKAGE_MAX_REQUEST_BYTES = 524_288
 BOOK_PACKAGE_MAX_CHUNKS = 256
 
 
+def _extract_page_from_evidence(evidence: Any) -> int | None:
+    """Extract a non-negative integer page number from canonical KCBook evidence (list or dict)."""
+    candidates: list[dict[str, Any]] = []
+    if isinstance(evidence, list):
+        candidates = [item for item in evidence if isinstance(item, dict)]
+    elif isinstance(evidence, dict):
+        candidates = [evidence]
+    for item in candidates:
+        anchor = item.get("anchor")
+        for raw in (item.get("page"), anchor.get("page") if isinstance(anchor, dict) else None):
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+                return raw
+            if isinstance(raw, str) and raw.strip().isdigit():
+                return int(raw.strip())
+    return None
+
+
 class BookPackageManifest(BaseModel):
     """Provenance manifest for a book-package/2 bundle."""
 
@@ -594,6 +612,23 @@ class BookPackageManifest(BaseModel):
     title: str
     language: str = "en"
     content_sha256: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_canonical_manifest(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        work = normalized.get("work")
+        if isinstance(work, dict):
+            if not normalized.get("book_id") and work.get("work_id"):
+                normalized["book_id"] = work["work_id"]
+            if not normalized.get("title") and work.get("title"):
+                normalized["title"] = work["title"]
+        edition = normalized.get("edition")
+        if isinstance(edition, dict) and not normalized.get("language") and edition.get("language"):
+            normalized["language"] = edition["language"]
+        return normalized
 
     @field_validator("book_id", "title", "content_sha256")
     @classmethod
@@ -628,6 +663,22 @@ class BookPackageObject(BaseModel):
     content: str
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_canonical_object(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if not normalized.get("object_type") and normalized.get("object_kind"):
+            normalized["object_type"] = normalized["object_kind"]
+        if not normalized.get("content") and normalized.get("text"):
+            normalized["content"] = normalized["text"]
+        if normalized.get("page") is None and "evidence" in normalized:
+            extracted_page = _extract_page_from_evidence(normalized.get("evidence"))
+            if extracted_page is not None:
+                normalized["page"] = extracted_page
+        return normalized
+
     @field_validator("object_id", "object_type", "content")
     @classmethod
     def required_non_empty(cls, v: str) -> str:
@@ -646,6 +697,27 @@ class BookPackageRelation(BaseModel):
     page: int | None = Field(default=None, ge=0)
     evidence: str | None = None
     properties: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_canonical_relation(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if not normalized.get("source_object_id") and normalized.get("from"):
+            normalized["source_object_id"] = normalized["from"]
+        if not normalized.get("target_object_id") and normalized.get("to"):
+            normalized["target_object_id"] = normalized["to"]
+        if not normalized.get("relation") and normalized.get("relation_type"):
+            normalized["relation"] = normalized["relation_type"]
+        raw_evidence = normalized.get("evidence")
+        if normalized.get("page") is None and raw_evidence is not None:
+            extracted_page = _extract_page_from_evidence(raw_evidence)
+            if extracted_page is not None:
+                normalized["page"] = extracted_page
+        if isinstance(raw_evidence, (list, dict)):
+            normalized["evidence"] = json.dumps(raw_evidence, ensure_ascii=False, sort_keys=True)
+        return normalized
 
     @field_validator("source_object_id", "target_object_id", "relation")
     @classmethod

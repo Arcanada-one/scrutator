@@ -604,3 +604,209 @@ def test_metrics_endpoint_exposes_prometheus_text_format():
     assert 'scrutator_namespace_chunks{namespace="arcanada-books-kb"} 42' in body
     assert "scrutator_graph_edges_total 10" in body
     assert "scrutator_entity_edges_total 25" in body
+
+
+# ── Bug 4: GET /v1/chunks package_id lookup & 422 guard ──────────────
+
+
+@pytest.mark.asyncio
+async def test_get_chunks_by_package_id_filters_metadata_and_optional_source_path():
+    from scrutator.db.repository import get_chunks_by_package_id
+
+    conn = AsyncMock()
+    conn.fetch.return_value = [
+        {
+            "chunk_id": CHUNK_1,
+            "chunk_index": 0,
+            "source_type": "book_object",
+            "source_path": "books/pkg-42/objects/obj-1",
+            "content_preview": "Canonical fact",
+            "metadata": '{"package_id": "pkg-42", "object_id": "obj-1"}',
+        }
+    ]
+    pool = _make_pool_mock(conn)
+
+    with patch("scrutator.db.repository.get_pool", new_callable=AsyncMock, return_value=pool):
+        rows = await get_chunks_by_package_id("pkg-42", namespace_id=5, source_path="books/pkg-42/objects/obj-1")
+
+    assert len(rows) == 1
+    assert rows[0].chunk_id == CHUNK_1
+    assert rows[0].metadata["package_id"] == "pkg-42"
+    sql = conn.fetch.call_args[0][0]
+    params = conn.fetch.call_args[0][1:]
+    assert "metadata->>'package_id' = $1" in sql
+    assert "namespace_id = $2" in sql
+    assert "source_path = $3" in sql
+    assert params == ("pkg-42", 5, "books/pkg-42/objects/obj-1")
+
+
+def test_chunks_endpoint_accepts_package_id_and_returns_list():
+    from scrutator.auth.dependency import require_tenant_context
+    from scrutator.db.models import ChunkLookupResult
+
+    ctx = TenantContext(
+        principal_id="reader-1",
+        principal_type="service",
+        allowed_namespace_ids=frozenset({5}),
+        allowed_namespace_names=frozenset({"arcanada-books-kb"}),
+        scopes=frozenset({"kb:ltm.read"}),
+    )
+    mock_rows = [
+        ChunkLookupResult(
+            chunk_id=CHUNK_1,
+            chunk_index=0,
+            source_path="books/pkg-42/objects/obj-1",
+            source_type="book_object",
+            content_preview="Fact 1",
+            metadata={"package_id": "pkg-42", "object_id": "obj-1"},
+        )
+    ]
+    app.dependency_overrides[require_tenant_context] = lambda: ctx
+    try:
+        with (
+            patch("scrutator.health.resolve_namespace_selector", new_callable=AsyncMock, return_value=5),
+            patch(
+                "scrutator.health.get_chunks_by_package_id",
+                new_callable=AsyncMock,
+                return_value=mock_rows,
+            ) as mock_by_pkg,
+            TestClient(app) as client,
+        ):
+            r = client.get("/v1/chunks", params={"namespace": "arcanada-books-kb", "package_id": "pkg-42"})
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert isinstance(data, list)
+        assert len(data) == 1
+        assert data[0]["chunk_id"] == CHUNK_1
+        assert data[0]["metadata"]["package_id"] == "pkg-42"
+        mock_by_pkg.assert_awaited_once_with("pkg-42", namespace_id=5, source_path=None)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_chunks_endpoint_requires_source_path_or_package_id():
+    from scrutator.auth.dependency import require_tenant_context
+
+    ctx = TenantContext(
+        principal_id="reader-1",
+        principal_type="service",
+        allowed_namespace_ids=frozenset({5}),
+        allowed_namespace_names=frozenset({"arcanada-books-kb"}),
+        scopes=frozenset({"kb:ltm.read"}),
+    )
+    app.dependency_overrides[require_tenant_context] = lambda: ctx
+    try:
+        with TestClient(app) as client:
+            r = client.get("/v1/chunks", params={"namespace": "arcanada-books-kb"})
+        assert r.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+
+# ── Bug 2: Canonical KCBookObject/v2 + KCBookRelation/v2 + manifest ──
+
+
+def test_book_package_ingest_accepts_canonical_v2_aliases_and_nested_manifest():
+    from scrutator.auth.capabilities import require_feeder_capability
+
+    payload = {
+        "namespace": "arcanada-books-kb",
+        "package_id": "pkg-canonical-001",
+        "manifest": {
+            "schema_version": "book-package/2",
+            "work": {"work_id": "work-canonical-001", "title": "Canonical Book Title"},
+            "edition": {"language": "ru"},
+            "content_sha256": "sha256:" + "d" * 64,
+        },
+        "objects": [
+            {
+                "object_id": "obj-a",
+                "object_kind": "fact",
+                "text": "Canonical fact text from KCBookObject/v2",
+                "evidence": [{"page": 11, "quote": "p11"}],
+            },
+            {
+                "object_id": "obj-b",
+                "object_kind": "claim",
+                "text": "Canonical claim text from KCBookObject/v2",
+                "evidence": [{"anchor": {"page": 14, "section": "ch2"}}],
+            },
+        ],
+        "relations": [
+            {
+                "from": "obj-a",
+                "to": "obj-b",
+                "relation_type": "supports",
+                "weight": 0.85,
+                "evidence": [{"anchor": {"page": 14}, "quote": "supports claim"}],
+            },
+            {
+                "from": "obj-b",
+                "to": "obj-a",
+                "relation_type": "cites",
+                "evidence": {"page": 15, "quote": "back reference"},
+            },
+        ],
+    }
+
+    req = BookPackageIngestRequest.model_validate(payload)
+    assert req.manifest.book_id == "work-canonical-001"
+    assert req.manifest.title == "Canonical Book Title"
+    assert req.manifest.language == "ru"
+    assert req.objects[0].object_type == "fact"
+    assert req.objects[0].content == "Canonical fact text from KCBookObject/v2"
+    assert req.objects[0].page == 11
+    assert req.objects[1].object_type == "claim"
+    assert req.objects[1].page == 14
+    assert req.relations[0].source_object_id == "obj-a"
+    assert req.relations[0].target_object_id == "obj-b"
+    assert req.relations[0].relation == "supports"
+    assert req.relations[0].page == 14
+    assert isinstance(req.relations[0].evidence, str)
+    assert '"page": 14' in req.relations[0].evidence
+    assert req.relations[1].page == 15
+    assert isinstance(req.relations[1].evidence, str)
+    assert '"page": 15' in req.relations[1].evidence
+
+    persisted_chunks: list[dict] = []
+
+    async def fake_replace(chunks, embeddings, sparse_weights, namespace_id, project_id=None, **_kw):
+        persisted_chunks.extend(chunks)
+        return len(chunks)
+
+    app.dependency_overrides[require_feeder_capability] = lambda: NamespaceCapability(
+        namespaces=frozenset({"arcanada-books-kb"})
+    )
+    try:
+        with (
+            patch("scrutator.search.book_ingest.upsert_namespace", new_callable=AsyncMock, return_value=11),
+            patch(
+                "scrutator.search.book_ingest._embed_single_document",
+                new_callable=AsyncMock,
+                side_effect=lambda texts: ([[0.1] * 1024 for _ in texts], [{"t": 1.0} for _ in texts]),
+            ),
+            patch("scrutator.search.book_ingest.replace_source_chunks_atomic", side_effect=fake_replace),
+            patch("scrutator.search.book_ingest.resolve_book_object_chunks", new_callable=AsyncMock, return_value={}),
+            patch(
+                "scrutator.search.book_ingest.upsert_book_relations", new_callable=AsyncMock, return_value=2
+            ) as mock_upsert_rels,
+            TestClient(app) as client,
+        ):
+            r = client.post("/v1/book-package/ingest", json=payload)
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["objects_indexed"] == 2
+        assert data["edges_indexed"] == 2
+        assert data["unresolved_relations"] == 0
+        assert persisted_chunks[0]["metadata"]["book_id"] == "work-canonical-001"
+        assert persisted_chunks[0]["metadata"]["book_language"] == "ru"
+        assert persisted_chunks[0]["metadata"]["page_start"] == 11
+        assert persisted_chunks[1]["metadata"]["page_start"] == 14
+        rels_passed = mock_upsert_rels.await_args.kwargs["relations"]
+        assert len(rels_passed) == 2
+        assert rels_passed[0]["relation"] == "supports"
+        assert rels_passed[0]["page"] == 14
+        assert rels_passed[1]["relation"] == "cites"
+        assert rels_passed[1]["page"] == 15
+    finally:
+        app.dependency_overrides.clear()
