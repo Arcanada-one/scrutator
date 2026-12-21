@@ -99,6 +99,20 @@
       ]
     },
     {
+      "id": "get-metrics",
+      "method": "GET",
+      "path": "/metrics",
+      "route": "/metrics",
+      "auth": "none",
+      "expect": {
+        "route_present": true
+      },
+      "entities": [
+        "route:GET /metrics",
+        "code_unit:src/scrutator/health.py"
+      ]
+    },
+    {
       "id": "get-v1-chunks",
       "method": "GET",
       "path": "/v1/chunks",
@@ -309,6 +323,21 @@
       ]
     },
     {
+      "id": "post-v1-book-package-ingest",
+      "method": "POST",
+      "path": "/v1/book-package/ingest",
+      "route": "/v1/book-package/ingest",
+      "auth": "none",
+      "expect": {
+        "route_present": true
+      },
+      "entities": [
+        "route:POST /v1/book-package/ingest",
+        "code_unit:src/scrutator/health.py"
+      ],
+      "mutating": true
+    },
+    {
       "id": "post-v1-chunk",
       "method": "POST",
       "path": "/v1/chunk",
@@ -379,6 +408,21 @@
       },
       "entities": [
         "route:POST /v1/fetch",
+        "code_unit:src/scrutator/health.py"
+      ],
+      "mutating": true
+    },
+    {
+      "id": "post-v1-graph-traverse",
+      "method": "POST",
+      "path": "/v1/graph/traverse",
+      "route": "/v1/graph/traverse",
+      "auth": "none",
+      "expect": {
+        "route_present": true
+      },
+      "entities": [
+        "route:POST /v1/graph/traverse",
         "code_unit:src/scrutator/health.py"
       ],
       "mutating": true

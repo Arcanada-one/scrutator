@@ -8,6 +8,7 @@ from scrutator.chunker.metadata import detect_language, extract_frontmatter, ext
 from scrutator.chunker.models import Chunk, ChunkMetadata, ChunkResult, SectionMeta
 from scrutator.chunker.splitters import (
     MAX_EMBEDDING_INPUT_CHARS,
+    PAGE_ANCHOR_RE,
     normalize_heading_path,
     semantic_split,
     split_by_headers,
@@ -31,6 +32,24 @@ def detect_type(source_path: str) -> str:
     return _TYPE_MAP.get(ext.lower(), "text")
 
 
+def _assign_page_ranges(chunks: list[Chunk]) -> None:
+    """Track page_start / page_end across chunks using canonical and legacy page anchors."""
+    current_page: int | None = None
+    for chunk in chunks:
+        matches = list(PAGE_ANCHOR_RE.finditer(chunk.content))
+        if matches:
+            pages = [int(m.group(1) or m.group(2)) for m in matches]
+            prefix = chunk.content[: matches[0].start()].strip()
+            page_start = pages[0] if current_page is None or not prefix else current_page
+            page_end = pages[-1]
+            current_page = pages[-1]
+        else:
+            page_start = current_page
+            page_end = current_page
+        chunk.metadata.page_start = page_start
+        chunk.metadata.page_end = page_end
+
+
 def chunk_document(
     content: str,
     source_path: str,
@@ -42,13 +61,16 @@ def chunk_document(
     file_type = source_type or detect_type(source_path)
 
     if file_type == "markdown":
-        return _chunk_markdown(content, source_path, max_tokens, overlap_tokens)
+        result = _chunk_markdown(content, source_path, max_tokens, overlap_tokens)
     elif file_type in ("python", "typescript", "javascript"):
-        return _chunk_code(content, source_path, file_type, max_tokens)
+        result = _chunk_code(content, source_path, file_type, max_tokens)
     elif token_count(content) <= max_tokens // 2 and len(content) <= MAX_EMBEDDING_INPUT_CHARS:
-        return _single_chunk(content, source_path, file_type)
+        result = _single_chunk(content, source_path, file_type)
     else:
-        return _chunk_sliding_window(content, source_path, file_type, max_tokens, overlap_tokens)
+        result = _chunk_sliding_window(content, source_path, file_type, max_tokens, overlap_tokens)
+
+    _assign_page_ranges(result.chunks)
+    return result
 
 
 def _make_chunk(

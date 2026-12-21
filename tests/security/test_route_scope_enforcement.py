@@ -192,7 +192,7 @@ def test_read_scoped_token_still_searches():
         token_client(READ_SCOPE) as client,
         patch("scrutator.health.search", new_callable=AsyncMock) as search,
     ):
-        search.return_value = MagicMock(results=[], total=0, query="q", search_time_ms=1.0)
+        search.return_value = MagicMock(results=[], total=0, query="q", search_time_ms=1.0, telemetry=None)
         response = client.post("/v1/search", json={"query": "q", "namespace": NAMESPACE})
     assert response.status_code == 200, response.text
     search.assert_awaited()

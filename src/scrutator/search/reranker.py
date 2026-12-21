@@ -90,6 +90,8 @@ async def rerank(query: str, candidates: list[SearchResult], top_k: int) -> list
             doc_token_vecs = np.array(token_vecs_list, dtype=np.float32)  # (n_d, dim)
             score = _maxsim(query_token_vecs, doc_token_vecs)
 
+            meta = candidate.metadata or {}
+            prior_hop = candidate.citation.graph_hop if candidate.citation is not None else None
             # Build or update Citation
             citation = Citation(
                 chunk_id=candidate.chunk_id,
@@ -99,6 +101,11 @@ async def rerank(query: str, candidates: list[SearchResult], top_k: int) -> list
                 heading_hierarchy=candidate.heading_hierarchy,
                 relevance_score=score,
                 score_kind="colbert_rerank",
+                page_start=meta.get("page_start"),
+                page_end=meta.get("page_end"),
+                package_id=meta.get("package_id"),
+                object_id=meta.get("object_id"),
+                graph_hop=prior_hop,
             )
             # Mutate a copy to avoid aliasing
             updated = candidate.model_copy(update={"score": score, "citation": citation})
@@ -131,6 +138,7 @@ def _apply_rrf_citations(results: list[SearchResult]) -> list[SearchResult]:
     out = []
     for r in results:
         if r.citation is None:
+            meta = r.metadata or {}
             citation = Citation(
                 chunk_id=r.chunk_id,
                 source_path=r.source_path,
@@ -139,6 +147,10 @@ def _apply_rrf_citations(results: list[SearchResult]) -> list[SearchResult]:
                 heading_hierarchy=r.heading_hierarchy,
                 relevance_score=r.score,
                 score_kind="rrf",
+                page_start=meta.get("page_start"),
+                page_end=meta.get("page_end"),
+                package_id=meta.get("package_id"),
+                object_id=meta.get("object_id"),
             )
             out.append(r.model_copy(update={"citation": citation}))
         else:

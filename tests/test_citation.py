@@ -125,6 +125,11 @@ class TestCitationShape:
             "heading_hierarchy",
             "relevance_score",
             "score_kind",
+            "page_start",
+            "page_end",
+            "package_id",
+            "object_id",
+            "graph_hop",
         }
         actual_keys = set(d.keys())
         assert expected_keys == actual_keys, f"Citation shape changed (ARCA-0180 contract broken). Got: {actual_keys}"

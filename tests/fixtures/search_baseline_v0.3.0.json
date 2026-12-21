@@ -7,10 +7,15 @@
       "citation": {
         "chunk_id": "c1",
         "chunk_index": 0,
+        "graph_hop": null,
         "heading_hierarchy": [
           "# Alpha",
           "## Intro"
         ],
+        "object_id": null,
+        "package_id": null,
+        "page_end": null,
+        "page_start": null,
         "relevance_score": 0.05,
         "schema_version": 1,
         "score_kind": "rrf",
@@ -39,9 +44,14 @@
       "citation": {
         "chunk_id": "c2",
         "chunk_index": 1,
+        "graph_hop": null,
         "heading_hierarchy": [
           "# Beta"
         ],
+        "object_id": null,
+        "package_id": null,
+        "page_end": null,
+        "page_start": null,
         "relevance_score": 0.03,
         "schema_version": 1,
         "score_kind": "rrf",

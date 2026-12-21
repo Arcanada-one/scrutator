@@ -133,16 +133,67 @@ async def ingest(
         try:
             chunk_ids = await repository.get_chunk_ids_by_source(req.source_path, namespace_id)
             graph = req.structured_graph
-            result = await repository.apply_structured_graph(
-                namespace_id=namespace_id,
-                source_path=req.source_path,
-                content_hash=graph.content_hash,
-                entities=[entity.model_dump() for entity in graph.entities],
-                edges=[edge.model_dump() for edge in graph.edges],
-                source_chunk_id=chunk_ids[0] if chunk_ids else None,
-                prior_entity_ids=prior_provenance["entity_ids"],
-                prior_edge_ids=prior_provenance["edge_ids"],
-            )
+            default_chunk_id = chunk_ids[0] if chunk_ids else None
+
+            # S2.3: resolve per-entity / per-edge provenance (source_chunk_id / object_id / page_number)
+            # instead of pinning all entities and edges to chunk_ids[0].
+            obj_ids_needed = [
+                oid
+                for item in (*graph.entities, *graph.edges)
+                for oid in (item.object_id,)
+                if oid is not None and item.source_chunk_id is None
+            ]
+            pages_needed = [
+                pg
+                for item in (*graph.entities, *graph.edges)
+                for pg in (item.page_number,)
+                if pg is not None and item.source_chunk_id is None
+            ]
+            obj_anchor_map: dict[str, str] = {}
+            page_anchor_map: dict[int, str] = {}
+            if obj_ids_needed or pages_needed:
+                obj_anchor_map, page_anchor_map = await repository.resolve_source_chunk_anchors(
+                    namespace_id=namespace_id,
+                    source_path=req.source_path,
+                    object_ids=obj_ids_needed,
+                    page_numbers=pages_needed,
+                )
+
+            entity_payloads: list[dict] = []
+            for entity in graph.entities:
+                d = entity.model_dump(exclude_none=True)
+                if "source_chunk_id" not in d:
+                    resolved = (obj_anchor_map.get(entity.object_id) if entity.object_id is not None else None) or (
+                        page_anchor_map.get(entity.page_number) if entity.page_number is not None else None
+                    )
+                    if resolved is not None:
+                        d["source_chunk_id"] = resolved
+                entity_payloads.append(d)
+
+            edge_payloads: list[dict] = []
+            for edge in graph.edges:
+                d = edge.model_dump(exclude_none=True)
+                if "source_chunk_id" not in d:
+                    resolved = (obj_anchor_map.get(edge.object_id) if edge.object_id is not None else None) or (
+                        page_anchor_map.get(edge.page_number) if edge.page_number is not None else None
+                    )
+                    if resolved is not None:
+                        d["source_chunk_id"] = resolved
+                edge_payloads.append(d)
+
+            apply_kwargs: dict = {
+                "namespace_id": namespace_id,
+                "source_path": req.source_path,
+                "content_hash": graph.content_hash,
+                "entities": entity_payloads,
+                "edges": edge_payloads,
+                "source_chunk_id": default_chunk_id,
+                "prior_entity_ids": prior_provenance["entity_ids"],
+                "prior_edge_ids": prior_provenance["edge_ids"],
+            }
+            if graph.append:
+                apply_kwargs["append"] = True
+            result = await repository.apply_structured_graph(**apply_kwargs)
             await repository.update_ltm_job(
                 job_id,
                 status="done",

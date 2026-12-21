@@ -166,6 +166,16 @@ class SearchRequest(BaseModel):
     # ARAS-0057: typed maturity floor — applied as a pre-ranking filter in every
     # SQL candidate arm when set. Only valid for the configured skills namespace.
     maturity: Literal["draft", "validated", "production"] | None = None
+    # S2.1 / S2.2 / S2.3: additive search controls (schema_version=1 compatible).
+    use_sparse: bool = True
+    package_id: str | None = None
+    book_id: str | None = None
+    object_types: list[str] | None = None
+    page_min: int | None = Field(default=None, ge=0)
+    page_max: int | None = Field(default=None, ge=0)
+    graph_hops: int = Field(default=0, ge=0, le=2)
+    graph_edge_types: list[str] | None = None
+    graph_weight: float = Field(default=1.0, ge=0.0)
 
     @field_validator("query")
     @classmethod
@@ -180,6 +190,12 @@ class SearchRequest(BaseModel):
         if v < 1:
             raise ValueError("limit must be >= 1")
         return min(v, _MAX_SEARCH_LIMIT)
+
+    @model_validator(mode="after")
+    def page_range_ordered(self) -> SearchRequest:
+        if self.page_min is not None and self.page_max is not None and self.page_max < self.page_min:
+            raise ValueError("page_max must be >= page_min")
+        return self
 
 
 class InjectionSignal(BaseModel):
@@ -231,6 +247,12 @@ class Citation(BaseModel):
     heading_hierarchy: list[str] = Field(default_factory=list)
     relevance_score: float  # score that produced the FINAL ordering
     score_kind: Literal["rrf", "colbert_rerank"]  # which score relevance_score holds
+    # S2.4: additive book-package/2 and graph provenance fields (schema_version=1 compatible).
+    page_start: int | None = None
+    page_end: int | None = None
+    package_id: str | None = None
+    object_id: str | None = None
+    graph_hop: int | None = None
 
 
 class SearchResult(BaseModel):
@@ -280,6 +302,22 @@ class GroupedSearchResult(BaseModel):
     member_count: int = 0
 
 
+class SearchTelemetry(BaseModel):
+    """Per-stage latency and retrieval telemetry (S2.6, additive schema_version=1)."""
+
+    embed_ms: float = 0.0
+    dense_ms: float = 0.0
+    sparse_ms: float = 0.0
+    fts_ms: float = 0.0
+    graph_ms: float = 0.0
+    rerank_ms: float = 0.0
+    total_ms: float = 0.0
+    chunks_scanned: int = 0
+    returned_tokens: int = 0
+    rrf_mode: Literal["2way", "3way", "4way"] = "2way"
+    rerank_used: bool = False
+
+
 class SearchResponse(BaseModel):
     """API response for POST /v1/search.
 
@@ -291,6 +329,7 @@ class SearchResponse(BaseModel):
     total: int
     query: str
     search_time_ms: float
+    telemetry: SearchTelemetry | None = None
 
 
 # ── SRCH-0038: exact whole-document fetch-by-id ──────────────────────
@@ -457,3 +496,210 @@ class SectionContext(BaseModel):
     children: list[SectionBreadcrumb] = Field(default_factory=list)
 
     model_config = {"populate_by_name": True}
+
+
+# ── S2.3: Bounded graph traversal ────────────────────────────────────
+
+
+class GraphTraverseRequest(BaseModel):
+    """API request for POST /v1/graph/traverse."""
+
+    namespace: str
+    seed_chunk_ids: list[str] = Field(default_factory=list)
+    seed_entity_names: list[str] = Field(default_factory=list)
+    seed_object_ids: list[str] = Field(default_factory=list)
+    max_hops: int = Field(default=1, ge=1, le=2)
+    edge_types: list[str] | None = None
+    limit: int = Field(default=50, ge=1, le=200)
+
+    model_config = {"extra": "forbid"}
+
+    @field_validator("namespace")
+    @classmethod
+    def namespace_not_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("namespace must not be empty")
+        return v.strip()
+
+    @model_validator(mode="after")
+    def validate_seeds(self) -> GraphTraverseRequest:
+        if not (self.seed_chunk_ids or self.seed_entity_names or self.seed_object_ids):
+            raise ValueError("at least one of seed_chunk_ids, seed_entity_names, or seed_object_ids is required")
+        for cid in self.seed_chunk_ids:
+            if not _is_uuid(cid):
+                raise ValueError(f"seed_chunk_id must be a UUID: {cid}")
+        return self
+
+
+class GraphNeighborChunk(BaseModel):
+    """A neighbor chunk discovered by graph traversal."""
+
+    chunk_id: str
+    source_path: str
+    source_type: str
+    chunk_index: int
+    hop_distance: int
+    score: float = 1.0
+    object_id: str | None = None
+    page_start: int | None = None
+    page_end: int | None = None
+    package_id: str | None = None
+
+
+class GraphEntityNode(BaseModel):
+    """An entity node discovered by graph traversal."""
+
+    entity_id: str
+    name: str
+    entity_type: str
+    source_chunk_id: str | None = None
+    hop_distance: int
+    properties: dict[str, Any] = Field(default_factory=dict)
+
+
+class GraphTraverseEdge(BaseModel):
+    """A connecting edge returned by graph traversal."""
+
+    source_id: str
+    target_id: str
+    edge_type: str
+    weight: float
+    hop_distance: int
+    kind: Literal["chunk", "entity"]
+    evidence: str | None = None
+
+
+class GraphTraverseResponse(BaseModel):
+    """API response for POST /v1/graph/traverse."""
+
+    namespace: str
+    neighbor_chunks: list[GraphNeighborChunk] = Field(default_factory=list)
+    entities: list[GraphEntityNode] = Field(default_factory=list)
+    edges: list[GraphTraverseEdge] = Field(default_factory=list)
+    telemetry: SearchTelemetry | None = None
+
+
+# ── S2.4: Native book-package/2 ingestion ────────────────────────────
+
+BOOK_PACKAGE_MAX_CONTENT_BYTES = 262_144
+BOOK_PACKAGE_MAX_REQUEST_BYTES = 524_288
+BOOK_PACKAGE_MAX_CHUNKS = 256
+
+
+class BookPackageManifest(BaseModel):
+    """Provenance manifest for a book-package/2 bundle."""
+
+    schema_version: Literal["book-package/2"] = "book-package/2"
+    book_id: str
+    title: str
+    language: str = "en"
+    content_sha256: str
+
+    @field_validator("book_id", "title", "content_sha256")
+    @classmethod
+    def required_non_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty")
+        return v.strip()
+
+
+class BookDocumentSlice(BaseModel):
+    """One bounded markdown slice of a book's document.md."""
+
+    source_path: str
+    content: str
+    source_type: str = "markdown"
+
+    @field_validator("source_path", "content")
+    @classmethod
+    def required_non_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty")
+        return v
+
+
+class BookPackageObject(BaseModel):
+    """One structured object row from objects.jsonl."""
+
+    object_id: str
+    object_type: str
+    page: int | None = Field(default=None, ge=0)
+    page_end: int | None = Field(default=None, ge=0)
+    content: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("object_id", "object_type", "content")
+    @classmethod
+    def required_non_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty")
+        return v
+
+
+class BookPackageRelation(BaseModel):
+    """One object-to-object relation row from relations.jsonl."""
+
+    source_object_id: str
+    target_object_id: str
+    relation: str
+    weight: float = Field(default=1.0, ge=0.0)
+    page: int | None = Field(default=None, ge=0)
+    evidence: str | None = None
+    properties: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("source_object_id", "target_object_id", "relation")
+    @classmethod
+    def required_non_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty")
+        return v.strip()
+
+
+class BookPackageIngestRequest(BaseModel):
+    """API request for POST /v1/book-package/ingest."""
+
+    namespace: str
+    package_id: str
+    manifest: BookPackageManifest
+    batch_index: int = Field(default=0, ge=0)
+    batch_total: int = Field(default=1, ge=1)
+    document_slices: list[BookDocumentSlice] = Field(default_factory=list)
+    objects: list[BookPackageObject] = Field(default_factory=list)
+    relations: list[BookPackageRelation] = Field(default_factory=list)
+    project: str | None = None
+
+    @field_validator("namespace", "package_id")
+    @classmethod
+    def required_non_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty")
+        return v.strip()
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> BookPackageIngestRequest:
+        if self.batch_index >= self.batch_total:
+            raise ValueError("batch_index must be < batch_total")
+        if not (self.document_slices or self.objects or self.relations):
+            raise ValueError("at least one of document_slices, objects, or relations is required")
+        total_bytes = sum(len(s.content.encode("utf-8")) for s in self.document_slices) + sum(
+            len(o.content.encode("utf-8")) for o in self.objects
+        )
+        if total_bytes > BOOK_PACKAGE_MAX_CONTENT_BYTES:
+            raise ValueError(
+                f"book-package ingest content exceeds {BOOK_PACKAGE_MAX_CONTENT_BYTES} bytes ({total_bytes})"
+            )
+        return self
+
+
+class BookPackageIngestResponse(BaseModel):
+    """API response for POST /v1/book-package/ingest."""
+
+    package_id: str
+    namespace: str
+    doc_ids: list[str] = Field(default_factory=list)
+    content_hashes: dict[str, str] = Field(default_factory=dict)
+    chunks_indexed: int = 0
+    objects_indexed: int = 0
+    edges_indexed: int = 0
+    unresolved_relations: int = 0
+    ingest_ms: float = 0.0

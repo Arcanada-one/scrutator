@@ -10,6 +10,19 @@ from scrutator.chunker.tokenizer import token_count
 
 _HEADER_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
 
+# Canonical book-package/2 page anchor (<a id="p0042"></a>) and backward-compatible
+# HTML comment form (<!-- page: 42 -->).
+PAGE_ANCHOR_RE = re.compile(
+    r"""<a\s+id=["']p0*(\d+)["']\s*>\s*</a>|<!--\s*page:\s*(\d+)\s*-->""",
+    re.IGNORECASE,
+)
+
+
+def extract_page_numbers(text: str) -> list[int]:
+    """Extract ordered integer page numbers from canonical and legacy page anchors."""
+    return [int(m.group(1) or m.group(2)) for m in PAGE_ANCHOR_RE.finditer(text)]
+
+
 # The shared embedding provider rejects any individual input over 24,000
 # characters, independently of Scrutator's approximate token budget.
 MAX_EMBEDDING_INPUT_CHARS = 24_000
@@ -132,6 +145,11 @@ def _hard_split(text: str, max_tokens: int) -> list[str]:
                 boundary = start + whitespace[-1].end()
                 if boundary > start:
                     end = boundary
+            # Never split inside a page anchor tag (<a id="pNNNN"></a> or <!-- page: N -->).
+            for match in PAGE_ANCHOR_RE.finditer(text, max(start, end - 64), min(len(text), end + 64)):
+                if match.start() < end < match.end():
+                    end = match.start() if match.start() > start else match.end()
+                    break
 
         chunks.append(text[start:end])
         start = end

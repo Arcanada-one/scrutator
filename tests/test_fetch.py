@@ -105,24 +105,30 @@ class TestSearchHitAugmentation:
     @pytest.mark.asyncio
     async def test_search_hit_has_content_hash_and_source_id(self):
         """The searcher projects source_id + content_hash from the already-selected metadata —
-        no new join. Exercised through the filtered (search_with_filters) branch."""
+        no new join. Exercised through the unified hybrid_search path with source_type."""
         doc_id, content_hash, rows = build_indexed_doc(_DOC, namespace="arcanada")
-        raw = [
-            {
-                "chunk_id": rows[0]["chunk_id"],
-                "content": rows[0]["content"],
-                "source_path": rows[0]["source_path"],
-                "source_type": rows[0]["source_type"],
-                "chunk_index": 0,
-                "score": 0.1,
-                "namespace": "arcanada",
-                "project": None,
-                "metadata": rows[0]["metadata"],
-            }
-        ]
+        from scrutator.db.models import SearchResult, doc_fields_from_metadata
         from scrutator.search import searcher
 
-        with patch.object(searcher, "search_with_filters", new_callable=AsyncMock, return_value=raw):
+        src_id, c_hash = doc_fields_from_metadata(rows[0]["metadata"])
+        hit_result = SearchResult(
+            chunk_id=rows[0]["chunk_id"],
+            content=rows[0]["content"],
+            source_path=rows[0]["source_path"],
+            source_type=rows[0]["source_type"],
+            chunk_index=0,
+            score=0.1,
+            namespace="arcanada",
+            project=None,
+            metadata=rows[0]["metadata"],
+            source_id=src_id,
+            content_hash=c_hash,
+        )
+        with (
+            patch.object(searcher, "embed_single", new_callable=AsyncMock, return_value=[0.1] * 1024),
+            patch.object(searcher, "embed_sparse", new_callable=AsyncMock, return_value=[{"q": 1.0}]),
+            patch.object(searcher, "hybrid_search", new_callable=AsyncMock, return_value=[hit_result]),
+        ):
             resp = await searcher.search(query="q", namespace_id=1, source_type="md")
 
         hit = resp.results[0]

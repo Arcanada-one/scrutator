@@ -151,6 +151,30 @@ async def backfill_missing_section_provenance() -> int:
         return 0
 
 
+async def backfill_sparse_postings() -> int:
+    """Idempotently populate sparse_postings from legacy sparse_vectors rows."""
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            status = await conn.execute(
+                """
+                INSERT INTO sparse_postings (namespace_id, token, chunk_id, weight)
+                SELECT c.namespace_id, kv.key, sv.chunk_id, kv.value::real
+                FROM sparse_vectors sv
+                JOIN chunks c ON c.id = sv.chunk_id
+                CROSS JOIN LATERAL jsonb_each_text(sv.token_weights) AS kv(key, value)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM sparse_postings sp WHERE sp.chunk_id = sv.chunk_id
+                )
+                ON CONFLICT (namespace_id, token, chunk_id) DO NOTHING
+                """
+            )
+            return int(status.rsplit(" ", 1)[-1]) if status else 0
+    except Exception:
+        logger.warning("background sparse_postings backfill skipped", exc_info=True)
+        return 0
+
+
 async def apply_schema() -> None:
     """Apply database schema (idempotent — uses IF NOT EXISTS)."""
     pool = await get_pool()

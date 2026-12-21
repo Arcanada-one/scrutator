@@ -115,11 +115,17 @@ class TestStructuredGraph:
         with pytest.raises(ValidationError, match="edge endpoints must reference declared entities"):
             StructuredGraph.model_validate(self._payload(edges=[edge]))
 
-    @pytest.mark.parametrize("weight", [False, True, 0.0, 0.5, 2.0])
+    @pytest.mark.parametrize("weight", [False, True, -0.1, float("nan"), float("inf"), "1.0"])
     def test_rejects_noncanonical_edge_weight(self, weight):
         edge = self._payload()["edges"][0] | {"weight": weight}
         with pytest.raises(ValidationError):
             StructuredGraph.model_validate(self._payload(edges=[edge]))
+
+    @pytest.mark.parametrize("weight", [0.0, 0.5, 1.0, 2.5])
+    def test_accepts_finite_non_negative_edge_weight(self, weight):
+        edge = self._payload()["edges"][0] | {"weight": weight}
+        parsed = StructuredGraph.model_validate(self._payload(edges=[edge]))
+        assert parsed.edges[0].weight == pytest.approx(weight)
 
     @pytest.mark.parametrize("relation", ["", "   ", "has whitespace", "bad/relation"])
     def test_rejects_invalid_relation_syntax(self, relation):

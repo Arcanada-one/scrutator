@@ -10,6 +10,7 @@ route addition or removal must update this page in the same pull request.
 | Route | Purpose |
 |---|---|
 | `GET /health` | Service status and version |
+| `GET /metrics` | Prometheus text exposition metrics for search stage latency, ingest counters, and corpus counts |
 | `POST /v1/chunk` | Chunk a document without indexing it |
 | `GET /v1/index/capability` | Read the effective namespace scope of the authenticated feeder credential |
 | `GET /v1/index/rollback-capability` | Read the effective namespace scope and operator flag of the authenticated rollback credential |
@@ -21,7 +22,9 @@ route addition or removal must update this page in the same pull request.
 | `POST /v1/project/index` | Index one bounded source in the configured project namespace using the principal's write scope and namespace grant; unavailable on shared instances by default |
 | `DELETE /v1/project/index` | Delete one source in the configured project namespace using the principal's write scope and namespace grant; unavailable on shared instances by default |
 | `POST /v1/index/batch` | Index a bounded same-namespace batch |
-| `POST /v1/search` | Run hybrid retrieval |
+| `POST /v1/book-package/ingest` | Ingest a bounded `book-package/2` batch (document slices, structured objects, and chunk-anchored relations); requires the feeder credential and namespace scope |
+| `POST /v1/search` | Run hybrid retrieval (dense, indexed sparse, full-text, and optional bounded graph expansion) |
+| `POST /v1/graph/traverse` | Bounded 1–2 hop graph traversal across chunk and entity edges within the caller's authorized namespace |
 | `POST /v1/fetch` | Fetch a document or bounded range by opaque ID |
 | `POST /v1/kc/read/begin` | Capture one private-generation selection and open its retention lease; refuses `CURRENT_AUTHORITY_UNAVAILABLE` unless an explicit authority backend is configured |
 | `POST /v1/kc/read/search` | Hybrid retrieval inside the captured private generation (lease-bound; request project/generation fields are not inputs) |

@@ -20,6 +20,7 @@ export type ScrutatorRouteRequest =
   | "DELETE /v1/memories"
   | "DELETE /v1/project/index"
   | "GET /health"
+  | "GET /metrics"
   | "GET /v1/chunks"
   | "GET /v1/edges/{chunk_id}"
   | "GET /v1/index/capability"
@@ -35,11 +36,13 @@ export type ScrutatorRouteRequest =
   | "GET /v1/navigate/section"
   | "GET /v1/project/write-preflight"
   | "GET /v1/stats"
+  | "POST /v1/book-package/ingest"
   | "POST /v1/chunk"
   | "POST /v1/dream/analyze"
   | "POST /v1/edges"
   | "POST /v1/edges/by-path"
   | "POST /v1/fetch"
+  | "POST /v1/graph/traverse"
   | "POST /v1/index"
   | "POST /v1/index/batch"
   | "POST /v1/index/capability-projection"
@@ -97,6 +100,63 @@ export const BeginReadRequestSchema = z.object({
     project: z.string(),
     purpose: z.string(),
     operation_id: z.string(),
+  });
+
+export const BookDocumentSliceSchema = z.object({
+    source_path: z.string(),
+    content: z.string(),
+    source_type: z.string().optional(),
+  });
+
+export const BookPackageManifestSchema = z.object({
+    schema_version: z.literal("book-package/2").optional(),
+    book_id: z.string(),
+    title: z.string(),
+    language: z.string().optional(),
+    content_sha256: z.string(),
+  });
+
+export const BookPackageObjectSchema = z.object({
+    object_id: z.string(),
+    object_type: z.string(),
+    page: z.number().int().nullable().optional(),
+    page_end: z.number().int().nullable().optional(),
+    content: z.string(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+  });
+
+export const BookPackageRelationSchema = z.object({
+    source_object_id: z.string(),
+    target_object_id: z.string(),
+    relation: z.string(),
+    weight: z.number().optional(),
+    page: z.number().int().nullable().optional(),
+    evidence: z.string().nullable().optional(),
+    properties: z.record(z.string(), z.unknown()).optional(),
+  });
+
+export const BookPackageIngestRequestSchema = z.object({
+    namespace: z.string(),
+    package_id: z.string(),
+    manifest: BookPackageManifestSchema,
+    batch_index: z.number().int().optional(),
+    batch_total: z.number().int().optional(),
+    document_slices: z.array(BookDocumentSliceSchema).optional(),
+    objects: z.array(BookPackageObjectSchema).optional(),
+    relations: z.array(BookPackageRelationSchema).optional(),
+    project: z.string().nullable().optional(),
+  });
+
+export const BookPackageIngestResponseSchema = z.object({
+    package_id: z.string(),
+    namespace: z.string(),
+    doc_ids: z.array(z.string()).optional(),
+    content_hashes: z.record(z.string(), z.string()).optional(),
+    chunks_indexed: z.number().int().optional(),
+    objects_indexed: z.number().int().optional(),
+    edges_indexed: z.number().int().optional(),
+    unresolved_relations: z.number().int().optional(),
+    ingest_ms: z.number().optional(),
   });
 
 export const BoostScoreSchema = z.object({
@@ -158,6 +218,8 @@ export const ChunkMetadataSchema = z.object({
     tags: z.array(z.string()).optional(),
     language: z.string().nullable().optional(),
     section: SectionMetaSchema.nullable().optional(),
+    page_start: z.number().int().nullable().optional(),
+    page_end: z.number().int().nullable().optional(),
   });
 
 export const ChunkSchema = z.object({
@@ -210,6 +272,11 @@ export const CitationSchema = z.object({
     heading_hierarchy: z.array(z.string()).optional(),
     relevance_score: z.number(),
     score_kind: z.enum(["rrf", "colbert_rerank"]),
+    page_start: z.number().int().nullable().optional(),
+    page_end: z.number().int().nullable().optional(),
+    package_id: z.string().nullable().optional(),
+    object_id: z.string().nullable().optional(),
+    graph_hop: z.number().int().nullable().optional(),
   });
 
 export const CrossReferenceSchema = z.object({
@@ -371,6 +438,70 @@ export const FetchResponseSchema = z.object({
     content_exact: z.boolean().optional(),
   });
 
+export const GraphEntityNodeSchema = z.object({
+    entity_id: z.string(),
+    name: z.string(),
+    entity_type: z.string(),
+    source_chunk_id: z.string().nullable().optional(),
+    hop_distance: z.number().int(),
+    properties: z.record(z.string(), z.unknown()).optional(),
+  });
+
+export const GraphNeighborChunkSchema = z.object({
+    chunk_id: z.string(),
+    source_path: z.string(),
+    source_type: z.string(),
+    chunk_index: z.number().int(),
+    hop_distance: z.number().int(),
+    score: z.number().optional(),
+    object_id: z.string().nullable().optional(),
+    page_start: z.number().int().nullable().optional(),
+    page_end: z.number().int().nullable().optional(),
+    package_id: z.string().nullable().optional(),
+  });
+
+export const GraphTraverseEdgeSchema = z.object({
+    source_id: z.string(),
+    target_id: z.string(),
+    edge_type: z.string(),
+    weight: z.number(),
+    hop_distance: z.number().int(),
+    kind: z.enum(["chunk", "entity"]),
+    evidence: z.string().nullable().optional(),
+  });
+
+export const GraphTraverseRequestSchema = z.object({
+    namespace: z.string(),
+    seed_chunk_ids: z.array(z.string()).optional(),
+    seed_entity_names: z.array(z.string()).optional(),
+    seed_object_ids: z.array(z.string()).optional(),
+    max_hops: z.number().int().optional(),
+    edge_types: z.array(z.string()).nullable().optional(),
+    limit: z.number().int().optional(),
+  });
+
+export const SearchTelemetrySchema = z.object({
+    embed_ms: z.number().optional(),
+    dense_ms: z.number().optional(),
+    sparse_ms: z.number().optional(),
+    fts_ms: z.number().optional(),
+    graph_ms: z.number().optional(),
+    rerank_ms: z.number().optional(),
+    total_ms: z.number().optional(),
+    chunks_scanned: z.number().int().optional(),
+    returned_tokens: z.number().int().optional(),
+    rrf_mode: z.enum(["2way", "3way", "4way"]).optional(),
+    rerank_used: z.boolean().optional(),
+  });
+
+export const GraphTraverseResponseSchema = z.object({
+    namespace: z.string(),
+    neighbor_chunks: z.array(GraphNeighborChunkSchema).optional(),
+    entities: z.array(GraphEntityNodeSchema).optional(),
+    edges: z.array(GraphTraverseEdgeSchema).optional(),
+    telemetry: SearchTelemetrySchema.nullable().optional(),
+  });
+
 export const SearchResultSchema = z.object({
     chunk_id: z.string(),
     content: z.string().optional(),
@@ -434,7 +565,12 @@ export const StructuredGraphEdgeSchema = z.object({
     source: z.string(),
     target: z.string(),
     relation: z.string(),
-    weight: z.literal(1.0).optional(),
+    weight: z.number().optional(),
+    source_chunk_id: z.string().nullable().optional(),
+    object_id: z.string().nullable().optional(),
+    page_number: z.number().int().nullable().optional(),
+    evidence: z.string().nullable().optional(),
+    properties: z.record(z.string(), z.unknown()).nullable().optional(),
   });
 
 export const StructuredGraphEntitySchema = z.object({
@@ -442,6 +578,9 @@ export const StructuredGraphEntitySchema = z.object({
     entity_type: z.string(),
     description: z.string().nullable().optional(),
     properties: z.record(z.string(), z.unknown()).optional(),
+    source_chunk_id: z.string().nullable().optional(),
+    object_id: z.string().nullable().optional(),
+    page_number: z.number().int().nullable().optional(),
   });
 
 export const StructuredGraphSchema = z.object({
@@ -449,6 +588,9 @@ export const StructuredGraphSchema = z.object({
     content_hash: z.string(),
     entities: z.array(StructuredGraphEntitySchema).optional(),
     edges: z.array(StructuredGraphEdgeSchema).optional(),
+    batch_index: z.number().int().optional(),
+    batch_total: z.number().int().optional(),
+    append: z.boolean().optional(),
   });
 
 export const IngestRequestSchema = z.object({
@@ -693,6 +835,15 @@ export const SearchRequestSchema = z.object({
     include_content: z.boolean().optional(),
     group_by: z.enum(["document", "section"]).nullable().optional(),
     maturity: z.enum(["draft", "validated", "production"]).nullable().optional(),
+    use_sparse: z.boolean().optional(),
+    package_id: z.string().nullable().optional(),
+    book_id: z.string().nullable().optional(),
+    object_types: z.array(z.string()).nullable().optional(),
+    page_min: z.number().int().nullable().optional(),
+    page_max: z.number().int().nullable().optional(),
+    graph_hops: z.number().int().optional(),
+    graph_edge_types: z.array(z.string()).nullable().optional(),
+    graph_weight: z.number().optional(),
   });
 
 export const SearchResponseSchema = z.object({
@@ -700,6 +851,7 @@ export const SearchResponseSchema = z.object({
     total: z.number().int(),
     query: z.string(),
     search_time_ms: z.number(),
+    telemetry: SearchTelemetrySchema.nullable().optional(),
   });
 
 export const SectionBreadcrumbSchema = z.object({

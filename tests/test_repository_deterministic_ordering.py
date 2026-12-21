@@ -50,7 +50,8 @@ async def test_three_way_hybrid_has_total_order_at_every_limit() -> None:
 
     _assert_dense_and_fts_total_order(sql)
     assert "ORDER BY r.rrf_score DESC, r.chunk_id ASC" in normalized
-    assert normalized.count("FROM jsonb_each_text($6::jsonb) AS q(key, value)") == 1
+    assert normalized.count("FROM sparse_postings sp") == 1
+    assert normalized.count("FROM unnest($6::text[], $7::real[]) AS q(token, q_weight)") == 1
     assert normalized.count("ORDER BY scored.sparse_score DESC, scored.id ASC") == 2
 
 

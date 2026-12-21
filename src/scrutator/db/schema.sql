@@ -65,11 +65,34 @@ CREATE INDEX IF NOT EXISTS idx_chunks_project ON chunks(project_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source_path);
 CREATE INDEX IF NOT EXISTS idx_chunks_hash ON chunks(content_hash);
 CREATE INDEX IF NOT EXISTS idx_chunks_metadata ON chunks USING gin(metadata);
+CREATE INDEX IF NOT EXISTS idx_chunks_meta_package_id
+    ON chunks ((metadata->>'package_id')) WHERE metadata ? 'package_id';
+CREATE INDEX IF NOT EXISTS idx_chunks_meta_book_id
+    ON chunks ((metadata->>'book_id')) WHERE metadata ? 'book_id';
+CREATE INDEX IF NOT EXISTS idx_chunks_meta_object_type
+    ON chunks ((metadata->>'object_type')) WHERE metadata ? 'object_type';
+CREATE INDEX IF NOT EXISTS idx_chunks_meta_object_id
+    ON chunks ((metadata->>'package_id'), (metadata->>'object_id')) WHERE metadata ? 'object_id';
+CREATE INDEX IF NOT EXISTS idx_chunks_meta_page_start
+    ON chunks (((metadata->>'page_start')::int)) WHERE metadata ? 'page_start';
 
 CREATE TABLE IF NOT EXISTS sparse_vectors (
     chunk_id UUID REFERENCES chunks(id) ON DELETE CASCADE PRIMARY KEY,
     token_weights JSONB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sparse_postings (
+    namespace_id INT NOT NULL REFERENCES namespaces(id) ON DELETE CASCADE,
+    token TEXT NOT NULL,
+    chunk_id UUID NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+    weight REAL NOT NULL,
+    PRIMARY KEY (namespace_id, token, chunk_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sparse_postings_lookup
+    ON sparse_postings(namespace_id, token, weight DESC);
+CREATE INDEX IF NOT EXISTS idx_sparse_postings_chunk
+    ON sparse_postings(chunk_id);
 
 CREATE TABLE IF NOT EXISTS graph_edges (
     id SERIAL PRIMARY KEY,
@@ -80,6 +103,7 @@ CREATE TABLE IF NOT EXISTS graph_edges (
     -- quantities of Part 5 §5.2. float32 is exact for integers only below 2^24, and live
     -- values already reach 9.6e6 (A2-308, migration 006).
     weight NUMERIC DEFAULT 1.0,
+    properties JSONB DEFAULT '{}',
     created_by TEXT DEFAULT 'dreamer',
     created_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE(source_chunk_id, target_chunk_id, edge_type)
@@ -114,6 +138,7 @@ CREATE TABLE IF NOT EXISTS entity_edges (
     target_entity_id UUID REFERENCES entities(id) ON DELETE CASCADE,
     relation TEXT NOT NULL,
     weight REAL DEFAULT 1.0,
+    properties JSONB DEFAULT '{}',
     source_chunk_id UUID REFERENCES chunks(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE(source_entity_id, target_entity_id, relation)

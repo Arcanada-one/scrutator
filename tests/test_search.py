@@ -753,6 +753,7 @@ class TestSearchDefaultPathUnchanged:
 
         data = resp.model_dump()
         data.pop("search_time_ms", None)
+        data.pop("telemetry", None)
 
         baseline_path = Path(__file__).parent / "fixtures" / "search_baseline_v0.3.0.json"
         baseline = json.loads(baseline_path.read_text())

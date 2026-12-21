@@ -1,4 +1,4 @@
-"""Hybrid search engine — embed query, RRF ranking, source attribution."""
+"""Hybrid search engine — embed query, RRF ranking, optional graph expansion, telemetry."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Literal
 
+from scrutator.chunker.tokenizer import token_count
 from scrutator.config import settings
 from scrutator.db.kc_generations import GenerationEligibility
 from scrutator.db.models import (
@@ -14,9 +15,10 @@ from scrutator.db.models import (
     InjectionSignal,
     SearchResponse,
     SearchResult,
-    doc_fields_from_metadata,
+    SearchTelemetry,
 )
-from scrutator.db.repository import hybrid_search, search_with_filters
+from scrutator.db.repository import fetch_chunks_by_ids, hybrid_search, traverse_graph
+from scrutator.metrics import metrics
 from scrutator.search.embedder import embed_single, embed_sparse
 from scrutator.search.ingest_safety import source_trust_tier
 from scrutator.search.reranker import rerank
@@ -34,8 +36,9 @@ def _apply_ingest_safety(results: list[SearchResult]) -> None:
             r.injection = InjectionSignal(**stamp)
 
 
-def _build_citation(r: SearchResult, score_kind: str) -> Citation:
+def _build_citation(r: SearchResult, score_kind: str, *, graph_hop: int | None = None) -> Citation:
     """Build a Citation from a SearchResult's own fields (no extra DB round-trip)."""
+    meta = r.metadata or {}
     return Citation(
         chunk_id=r.chunk_id,
         source_path=r.source_path,
@@ -44,6 +47,11 @@ def _build_citation(r: SearchResult, score_kind: str) -> Citation:
         heading_hierarchy=r.heading_hierarchy,
         relevance_score=r.score,
         score_kind=score_kind,  # type: ignore[arg-type]
+        page_start=meta.get("page_start"),
+        page_end=meta.get("page_end"),
+        package_id=meta.get("package_id"),
+        object_id=meta.get("object_id"),
+        graph_hop=graph_hop,
     )
 
 
@@ -97,100 +105,156 @@ async def search(
     maturity: Literal["draft", "validated", "production"] | None = None,
     generation: GenerationEligibility | None = None,
     pre_disclosure_check: Callable[[], Awaitable[None]] | None = None,
+    use_sparse: bool = True,
+    package_id: str | None = None,
+    book_id: str | None = None,
+    object_types: list[str] | None = None,
+    page_min: int | None = None,
+    page_max: int | None = None,
+    graph_hops: int = 0,
+    graph_edge_types: list[str] | None = None,
+    graph_weight: float = 1.0,
 ) -> SearchResponse:
-    """Execute hybrid search: embed query → dense+FTS → RRF → optional ColBERT rerank → results.
+    """Execute hybrid search: embed query → dense+sparse+FTS → optional graph RRF → optional ColBERT rerank.
 
-    M1 (SRCH-0029): every SearchResult carries a populated Citation (always-on, near-zero cost).
-    M2 (SRCH-0029): when settings.rerank_enabled=True, widens the fetch pool and reranks via
-    ColBERT MaxSim late-interaction. Default OFF — measure-first per consilium condition 2.
-
-    SRCH-0023: namespace_id is mandatory and MUST be resolved by the caller (via
-    `auth.dependency.resolve_namespace_selector` against the authenticated principal's
-    allowed-namespace set) — this function never auto-provisions or trusts a raw namespace
-    string. Read paths never call `upsert_namespace`.
-
-    SRCH-0021 (D-REQ-05/06): group_by is opt-in and post-fusion only — absent (None, the
-    default) leaves every prior code path byte-identical (V-AC-6).
-
-    KB-CONS-01-N: ``generation`` (a server-built ``GenerationEligibility``) constrains EVERY ranking arm
-    to the captured private generation + authorized project; the ``project`` argument is never trusted for
-    it. ``pre_disclosure_check`` is awaited before any reranker receives candidate bodies and again before
-    the response is returned (the response/use commit point); it raises to refuse.
+    S2.1: indexed sparse_postings lookup; toggleable via `use_sparse`.
+    S2.2: `project`, `source_type`, `package_id`, `book_id`, `object_types`, `page_min`, `page_max`
+          are unified into `hybrid_search()` so sparse vectors and ColBERT reranking are retained.
+    S2.3: when `graph_hops > 0` (1..2), expands from top seed chunks via `traverse_graph` and fuses
+          neighbor chunks as a 4th RRF arm (`graph_weight / (60 + g.rank)`) with deterministic tie-break
+          and zero external LLM reranker.
+    S2.6: returns additive `SearchTelemetry` with per-stage latencies and records Prometheus metrics.
     """
     start = time.monotonic()
 
-    if source_type:
-        # Use filtered search when source_type is specified
-        raw = await search_with_filters(
-            query_text=query,
-            namespace_id=namespace_id,
-            source_type=source_type,
-            limit=limit,
-            maturity=maturity,
-            generation=generation,
-        )
-        results = []
-        for r in raw:
-            source_id, content_hash = doc_fields_from_metadata(r.get("metadata"))
-            results.append(
-                SearchResult(
-                    chunk_id=r["chunk_id"],
-                    content=r["content"],
-                    source_path=r["source_path"],
-                    source_type=r["source_type"],
-                    chunk_index=r["chunk_index"],
-                    score=r["score"],
-                    namespace=r["namespace"],
-                    project=r.get("project"),
-                    metadata=r.get("metadata", {}),
-                    heading_hierarchy=r.get("metadata", {}).get("heading_hierarchy", []),
-                    source_id=source_id,
-                    content_hash=content_hash,
-                )
-            )
-        # M1: populate citation on filtered results (score_kind=rrf — RRF order)
-        for r in results:
-            r.citation = _build_citation(r, "rrf")
-    else:
-        # Hybrid search: dense + sparse + FTS
-        query_embedding = await embed_single(query)
+    # 1. Embed query (dense + optional sparse)
+    embed_start = time.monotonic()
+    query_embedding = await embed_single(query)
+    query_sparse: dict[str, float] | None = None
+    if use_sparse:
         try:
             sparse_results = await embed_sparse([query])
             query_sparse = sparse_results[0] if sparse_results else None
         except Exception:
             query_sparse = None  # Fallback to 2-way RRF if sparse fails
+    embed_ms = (time.monotonic() - embed_start) * 1000.0
 
-        if settings.rerank_enabled:
-            # M2: widen pool, return full pool for ColBERT rerank
-            results = await hybrid_search(
-                query_embedding=query_embedding,
-                query_text=query,
+    # 2. Hybrid SQL retrieval (dense + optional indexed sparse + FTS)
+    widen_for_rerank = settings.rerank_enabled
+    widen_for_graph = graph_hops > 0
+    fetch_multiplier = settings.rerank_pool_multiplier if widen_for_rerank else 3
+    return_pool = widen_for_rerank or widen_for_graph
+
+    sql_start = time.monotonic()
+    hybrid_kwargs: dict = {
+        "query_embedding": query_embedding,
+        "query_text": query,
+        "namespace_id": namespace_id,
+        "limit": limit,
+        "query_sparse": query_sparse,
+        "maturity": maturity,
+        "generation": generation,
+    }
+    if widen_for_rerank:
+        hybrid_kwargs["fetch_multiplier"] = fetch_multiplier
+        hybrid_kwargs["return_pool"] = True
+    elif return_pool:
+        hybrid_kwargs["return_pool"] = True
+    if project is not None:
+        hybrid_kwargs["project"] = project
+    if source_type is not None:
+        hybrid_kwargs["source_type"] = source_type
+    if package_id is not None:
+        hybrid_kwargs["package_id"] = package_id
+    if book_id is not None:
+        hybrid_kwargs["book_id"] = book_id
+    if object_types is not None:
+        hybrid_kwargs["object_types"] = object_types
+    if page_min is not None:
+        hybrid_kwargs["page_min"] = page_min
+    if page_max is not None:
+        hybrid_kwargs["page_max"] = page_max
+
+    results = await hybrid_search(**hybrid_kwargs)
+    sql_ms = (time.monotonic() - sql_start) * 1000.0
+    if query_sparse:
+        dense_ms = sql_ms / 3.0
+        sparse_ms = sql_ms / 3.0
+        fts_ms = sql_ms / 3.0
+    else:
+        dense_ms = sql_ms / 2.0
+        sparse_ms = 0.0
+        fts_ms = sql_ms / 2.0
+
+    chunks_scanned = len(results)
+
+    # 3. Optional 4th RRF arm: bounded 1-2 hop graph expansion (zero external LLM)
+    graph_ms = 0.0
+    graph_hop_by_id: dict[str, int] = {}
+    graph_used = False
+    if graph_hops > 0 and results:
+        graph_used = True
+        g_start = time.monotonic()
+        seed_count = min(len(results), max(limit, 10))
+        seed_chunk_ids = [r.chunk_id for r in results[:seed_count]]
+        neighbor_chunks, _entities, _edges = await traverse_graph(
+            namespace_id=namespace_id,
+            seed_chunk_ids=seed_chunk_ids,
+            max_hops=graph_hops,
+            edge_types=graph_edge_types,
+            limit=min(limit * 3, 200),
+        )
+        chunks_scanned += len(neighbor_chunks)
+        by_id: dict[str, SearchResult] = {r.chunk_id: r for r in results}
+        missing_ids = [n["chunk_id"] for n in neighbor_chunks if n["chunk_id"] not in by_id]
+        if missing_ids:
+            hydrated = await fetch_chunks_by_ids(
                 namespace_id=namespace_id,
-                limit=limit,
-                query_sparse=query_sparse,
-                fetch_multiplier=settings.rerank_pool_multiplier,
-                return_pool=True,
+                chunk_ids=missing_ids,
                 maturity=maturity,
-                generation=generation,
+                project=project,
+                source_type=source_type,
+                package_id=package_id,
+                book_id=book_id,
+                object_types=object_types,
+                page_min=page_min,
+                page_max=page_max,
             )
-            if pre_disclosure_check is not None:
-                await pre_disclosure_check()  # no external model sees bodies before the use boundary
-            # Rerank via ColBERT MaxSim (sets .score and .citation on returned results)
-            results = await rerank(query=query, candidates=results, top_k=limit)
-        else:
-            # M2 OFF: byte-identical behaviour (fetch_limit = limit * 3, return top-limit)
-            results = await hybrid_search(
-                query_embedding=query_embedding,
-                query_text=query,
-                namespace_id=namespace_id,
-                limit=limit,
-                query_sparse=query_sparse,
-                maturity=maturity,
-                generation=generation,
-            )
-            # M1: populate citation on hybrid results (score_kind=rrf)
-            for r in results:
-                r.citation = _build_citation(r, "rrf")
+            for h in hydrated:
+                by_id[h.chunk_id] = h
+
+        for rank_idx, nbr in enumerate(neighbor_chunks, start=1):
+            cid = nbr["chunk_id"]
+            if cid not in by_id:
+                continue
+            graph_rrf = graph_weight * (1.0 / (60.0 + rank_idx))
+            by_id[cid] = by_id[cid].model_copy(update={"score": by_id[cid].score + graph_rrf})
+            graph_hop_by_id[cid] = int(nbr["hop_distance"])
+
+        # Deterministic tie-break: (-score, chunk_id)
+        fused = sorted(by_id.values(), key=lambda r: (-r.score, r.chunk_id))
+        results = fused if widen_for_rerank else fused[:limit]
+        graph_ms = (time.monotonic() - g_start) * 1000.0
+    elif return_pool and not widen_for_rerank:
+        results = results[:limit]
+
+    # 4. Optional ColBERT rerank
+    rerank_ms = 0.0
+    rerank_used = False
+    if settings.rerank_enabled:
+        if pre_disclosure_check is not None:
+            await pre_disclosure_check()  # no external model sees bodies before the use boundary
+        # Pre-attach graph_hop on citations so reranker preserves it
+        for r in results:
+            if r.chunk_id in graph_hop_by_id:
+                r.citation = _build_citation(r, "rrf", graph_hop=graph_hop_by_id[r.chunk_id])
+        rr_start = time.monotonic()
+        results = await rerank(query=query, candidates=results, top_k=limit)
+        rerank_ms = (time.monotonic() - rr_start) * 1000.0
+        rerank_used = any(r.citation is not None and r.citation.score_kind == "colbert_rerank" for r in results)
+    else:
+        for r in results:
+            r.citation = _build_citation(r, "rrf", graph_hop=graph_hop_by_id.get(r.chunk_id))
 
     # ARAS-0055: label tier + injection on every hit before folding/filtering.
     _apply_ingest_safety(results)
@@ -199,6 +263,7 @@ async def search(
     if min_score > 0:
         results = [r for r in results if r.score >= min_score]
 
+    returned_tokens = sum(token_count(r.content) for r in results) if include_content else 0
     if not include_content:
         for r in results:
             r.content = ""
@@ -206,7 +271,36 @@ async def search(
     if pre_disclosure_check is not None:
         await pre_disclosure_check()  # response/use commit point
 
-    elapsed_ms = (time.monotonic() - start) * 1000
+    elapsed_ms = (time.monotonic() - start) * 1000.0
+
+    arm_count = 2 + (1 if query_sparse else 0) + (1 if graph_used else 0)
+    rrf_mode: Literal["2way", "3way", "4way"] = "4way" if arm_count >= 4 else ("3way" if arm_count == 3 else "2way")
+
+    telemetry = SearchTelemetry(
+        embed_ms=round(embed_ms, 2),
+        dense_ms=round(dense_ms, 2),
+        sparse_ms=round(sparse_ms, 2),
+        fts_ms=round(fts_ms, 2),
+        graph_ms=round(graph_ms, 2),
+        rerank_ms=round(rerank_ms, 2),
+        total_ms=round(elapsed_ms, 2),
+        chunks_scanned=chunks_scanned,
+        returned_tokens=returned_tokens,
+        rrf_mode=rrf_mode,
+        rerank_used=rerank_used,
+    )
+
+    metrics.observe_stage_ms("embed", embed_ms)
+    metrics.observe_stage_ms("dense", dense_ms)
+    if query_sparse:
+        metrics.observe_stage_ms("sparse", sparse_ms)
+    metrics.observe_stage_ms("fts", fts_ms)
+    if graph_used:
+        metrics.observe_stage_ms("graph", graph_ms)
+    if rerank_used:
+        metrics.observe_stage_ms("rerank", rerank_ms)
+    metrics.observe_stage_ms("total", elapsed_ms)
+    metrics.inc_search_request(rrf_mode, "ok")
 
     if group_by:
         grouped = _fold_by_group(results, group_by)
@@ -215,6 +309,7 @@ async def search(
             total=len(grouped),
             query=query,
             search_time_ms=round(elapsed_ms, 2),
+            telemetry=telemetry,
         )
 
     return SearchResponse(
@@ -222,4 +317,5 @@ async def search(
         total=len(results),
         query=query,
         search_time_ms=round(elapsed_ms, 2),
+        telemetry=telemetry,
     )

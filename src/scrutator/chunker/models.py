@@ -38,6 +38,8 @@ class ChunkMetadata(BaseModel):
     tags: list[str] = Field(default_factory=list)
     language: str | None = None
     section: SectionMeta | None = None
+    page_start: int | None = None
+    page_end: int | None = None
 
 
 class Chunk(BaseModel):

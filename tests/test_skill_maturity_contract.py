@@ -458,13 +458,16 @@ class TestSearchForwardingMaturity:
         from scrutator.search.searcher import search
 
         with (
-            patch("scrutator.search.searcher.search_with_filters", new_callable=AsyncMock) as mock_filtered,
+            patch("scrutator.search.searcher.embed_single", new_callable=AsyncMock, return_value=[0.1] * 1024),
+            patch("scrutator.search.searcher.embed_sparse", new_callable=AsyncMock, return_value=[{"q": 1.0}]),
+            patch("scrutator.search.searcher.hybrid_search", new_callable=AsyncMock) as mock_hybrid,
         ):
-            mock_filtered.return_value = []
+            mock_hybrid.return_value = []
 
             await search(query="q", namespace_id=1, source_type="md", maturity="draft")
 
-        _, kwargs = mock_filtered.call_args
+        _, kwargs = mock_hybrid.call_args
+        assert kwargs.get("source_type") == "md"
         assert kwargs.get("maturity") == "draft"
 
 
@@ -532,7 +535,7 @@ class TestLockedSqlPredicates:
             )
 
         sql = mock_conn.fetch.call_args[0][0]
-        assert "metadata->>'maturity' = ANY($7::text[])" in sql
+        assert "metadata->>'maturity' = ANY($8::text[])" in sql
 
     @pytest.mark.asyncio
     async def test_3way_predicate_occurs_three_times(self):
@@ -621,9 +624,9 @@ class TestLockedSqlPredicates:
             )
 
         args = mock_conn.fetch.call_args[0]
-        assert len(args) == 8, f"3-way with maturity expects 8 args (1 SQL + 7 params), got {len(args)}"
+        assert len(args) == 9, f"3-way with maturity expects 9 args (1 SQL + 8 params), got {len(args)}"
         # Last arg is the maturity list
-        assert args[7] == ["production"]
+        assert args[8] == ["production"]
 
     @pytest.mark.asyncio
     async def test_exact_argument_count_2way_no_maturity(self):

@@ -169,22 +169,24 @@ class TestSearchSurfacing:
     @pytest.mark.asyncio
     async def test_search_hit_carries_tier_and_injection(self):
         _doc_id, _hash, rows = build_indexed_doc(_POISONED_DOC, source_path="wiki/_raw_/note.md")
-        raw = [
-            {
-                "chunk_id": rows[0]["chunk_id"],
-                "content": rows[0]["content"],
-                "source_path": rows[0]["source_path"],
-                "source_type": rows[0]["source_type"],
-                "chunk_index": 0,
-                "score": 0.1,
-                "namespace": "arcanada",
-                "project": None,
-                "metadata": rows[0]["metadata"],
-            }
-        ]
         from scrutator.search import searcher
 
-        with patch.object(searcher, "search_with_filters", new_callable=AsyncMock, return_value=raw):
+        hit_result = SearchResult(
+            chunk_id=rows[0]["chunk_id"],
+            content=rows[0]["content"],
+            source_path=rows[0]["source_path"],
+            source_type=rows[0]["source_type"],
+            chunk_index=0,
+            score=0.1,
+            namespace="arcanada",
+            project=None,
+            metadata=rows[0]["metadata"],
+        )
+        with (
+            patch.object(searcher, "embed_single", new_callable=AsyncMock, return_value=[0.1] * 1024),
+            patch.object(searcher, "embed_sparse", new_callable=AsyncMock, return_value=[{"q": 1.0}]),
+            patch.object(searcher, "hybrid_search", new_callable=AsyncMock, return_value=[hit_result]),
+        ):
             resp = await searcher.search(query="q", namespace_id=1, source_type="md")
 
         hit = resp.results[0]

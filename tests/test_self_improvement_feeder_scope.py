@@ -111,6 +111,7 @@ FEEDER_APPENDED_SCOPES = (
     "mail-arcana",
     "collective-mailbox",
     "custodium-arcana",
+    "arcanada-books-kb",
 )
 
 
@@ -144,9 +145,12 @@ def test_compose_appends_only_reviewed_skills_proof_scopes():
         "kc2-store,governance,decisions,lessons,research,history-datarim,unreviewed,"
         "collective,contract-place,conversion-arcana,prime-agent,doclab-arcana,"
         "contracts,integrations,universal-program,knowledge-contract,road-mapmd,mail-arcana,"
-        "collective-mailbox,custodium-arcana"
+        "collective-mailbox,custodium-arcana,arcanada-books-kb"
     )
-    assert environment["SCRUTATOR_ROLLBACK_NAMESPACES"] == ("${SCRUTATOR_ROLLBACK_NAMESPACES:-},skills")
+    assert environment["SCRUTATOR_LTM_WRITER_NAMESPACES"] == ("${SCRUTATOR_LTM_WRITER_NAMESPACES:-},arcanada-books-kb")
+    assert environment["SCRUTATOR_ROLLBACK_NAMESPACES"] == (
+        "${SCRUTATOR_ROLLBACK_NAMESPACES:-},skills,arcanada-books-kb"
+    )
     assert "SCRUTATOR_CAPABILITY_PROJECTION_TOKEN" not in environment
     assert "SCRUTATOR_CAPABILITY_PROJECTION_TENANTS" not in environment
 
@@ -157,7 +161,7 @@ def test_production_deploy_injects_dense_sparse_flag_without_mutating_dotenv():
 
     environment = compose["services"]["scrutator"]["environment"]
     assert environment["SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED"] == (
-        "${SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED:-false}"
+        "${SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED:-true}"
     )
 
     deploy_step = next(step for step in workflow["jobs"]["deploy"]["steps"] if step.get("name") == "Deploy")

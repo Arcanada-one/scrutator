@@ -2,12 +2,13 @@
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager, suppress
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from scrutator import __version__, access_log
 from scrutator.auth.capabilities import (
@@ -38,17 +39,31 @@ from scrutator.capability_projection import (
 from scrutator.chunker.engine import chunk_document
 from scrutator.chunker.models import ChunkRequest, ChunkResponse
 from scrutator.config import settings
-from scrutator.db.connection import apply_schema, backfill_missing_section_provenance, close_pool, get_pool
+from scrutator.db.connection import (
+    apply_schema,
+    backfill_missing_section_provenance,
+    backfill_sparse_postings,
+    close_pool,
+    get_pool,
+)
 from scrutator.db.models import (
+    BOOK_PACKAGE_MAX_REQUEST_BYTES,
     INDEX_BATCH_MAX_DOCUMENT_BYTES,
     INDEX_BATCH_MAX_REQUEST_BYTES,
     BatchIndexRequest,
     BatchIndexResponse,
+    BookPackageIngestRequest,
+    BookPackageIngestResponse,
     ChunkLookupResult,
     DeleteSourceRequest,
     DeleteSourceResponse,
     FetchRequest,
     FetchResponse,
+    GraphEntityNode,
+    GraphNeighborChunk,
+    GraphTraverseEdge,
+    GraphTraverseRequest,
+    GraphTraverseResponse,
     IndexRequest,
     IndexResponse,
     IndexStats,
@@ -58,6 +73,7 @@ from scrutator.db.models import (
     ProjectWritePreflightResponse,
     SearchRequest,
     SearchResponse,
+    SearchTelemetry,
     SectionContext,
 )
 from scrutator.db.repository import (
@@ -65,9 +81,11 @@ from scrutator.db.repository import (
     delete_edges_by_creator,
     get_chunks_by_source_path,
     get_edges_for_chunk,
+    get_metrics_counts,
     get_namespaces,
     get_stats,
     insert_edges,
+    traverse_graph,
     upsert_namespace,
 )
 from scrutator.dream.analyzer import analyze as dream_analyze
@@ -99,8 +117,10 @@ from scrutator.memory.service import (
 from scrutator.memory.service import (
     recall as memory_recall,
 )
+from scrutator.metrics import metrics
 from scrutator.request_limits import BoundedRequestBodyMiddleware
 from scrutator.request_rate_limit import SlidingWindowRateLimiter
+from scrutator.search.book_ingest import ingest_book_package
 from scrutator.search.embedder import close_client as close_embedding_client
 from scrutator.search.fetcher import fetch as fetch_document
 from scrutator.search.indexer import BatchIndexLimitError, index_document, index_documents, populate_exact_evidence
@@ -114,17 +134,20 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """Startup: connect to DB and apply schema. Shutdown: close pool."""
     backfill_task: asyncio.Task[int] | None = None
+    sparse_backfill_task: asyncio.Task[int] | None = None
     try:
         await get_pool()
         await apply_schema()
         backfill_task = asyncio.create_task(backfill_missing_section_provenance())
+        sparse_backfill_task = asyncio.create_task(backfill_sparse_postings())
     except Exception:
         pass  # DB optional — chunking works without it
     yield
-    if backfill_task is not None and not backfill_task.done():
-        backfill_task.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await backfill_task
+    for task in (backfill_task, sparse_backfill_task):
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
     await close_embedding_client()
     await close_pool()
 
@@ -152,6 +175,11 @@ app.add_middleware(
     BoundedRequestBodyMiddleware,
     path="/v1/project/index",
     max_bytes=INDEX_BATCH_MAX_REQUEST_BYTES,
+)
+app.add_middleware(
+    BoundedRequestBodyMiddleware,
+    path="/v1/book-package/ingest",
+    max_bytes=BOOK_PACKAGE_MAX_REQUEST_BYTES,
 )
 
 
@@ -194,6 +222,33 @@ async def health() -> dict:
         "service": settings.app_name,
         "version": __version__,
     }
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+async def metrics_endpoint() -> PlainTextResponse:
+    """Prometheus text exposition metrics (S2.6) scrapeable by obs-alloy / obs-mimir."""
+    db_pool_size: int | None = None
+    db_pool_free: int | None = None
+    namespace_chunks: dict[str, int] | None = None
+    graph_edges_total: int | None = None
+    entity_edges_total: int | None = None
+    try:
+        pool = await get_pool()
+        if hasattr(pool, "get_size"):
+            db_pool_size = int(pool.get_size())
+        if hasattr(pool, "get_idle_size"):
+            db_pool_free = int(pool.get_idle_size())
+        namespace_chunks, graph_edges_total, entity_edges_total = await get_metrics_counts()
+    except Exception:
+        pass
+    body = metrics.render(
+        db_pool_size=db_pool_size,
+        db_pool_free=db_pool_free,
+        namespace_chunks=namespace_chunks,
+        graph_edges_total=graph_edges_total,
+        entity_edges_total=entity_edges_total,
+    )
+    return PlainTextResponse(body, media_type="text/plain; version=0.0.4; charset=utf-8")
 
 
 @app.post("/v1/chunk", response_model=ChunkResponse)
@@ -473,19 +528,99 @@ async def search_endpoint(
     access_log.note_query(request.query)
     namespace_id = await resolve_namespace_selector(ctx, request.namespace)
     try:
-        return await search(
-            query=request.query,
-            namespace_id=namespace_id,
-            project=request.project,
-            source_type=request.source_type,
-            limit=request.limit,
-            min_score=request.min_score,
-            include_content=request.include_content,
-            group_by=request.group_by,
-            maturity=request.maturity,
-        )
+        search_kwargs: dict = {
+            "query": request.query,
+            "namespace_id": namespace_id,
+            "project": request.project,
+            "source_type": request.source_type,
+            "limit": request.limit,
+            "min_score": request.min_score,
+            "include_content": request.include_content,
+            "group_by": request.group_by,
+            "maturity": request.maturity,
+        }
+        if not request.use_sparse:
+            search_kwargs["use_sparse"] = False
+        if request.package_id is not None:
+            search_kwargs["package_id"] = request.package_id
+        if request.book_id is not None:
+            search_kwargs["book_id"] = request.book_id
+        if request.object_types is not None:
+            search_kwargs["object_types"] = request.object_types
+        if request.page_min is not None:
+            search_kwargs["page_min"] = request.page_min
+        if request.page_max is not None:
+            search_kwargs["page_max"] = request.page_max
+        if request.graph_hops:
+            search_kwargs["graph_hops"] = request.graph_hops
+        if request.graph_edge_types is not None:
+            search_kwargs["graph_edge_types"] = request.graph_edge_types
+        if request.graph_weight != 1.0:
+            search_kwargs["graph_weight"] = request.graph_weight
+        return await search(**search_kwargs)
     except Exception as e:
+        metrics.inc_search_request("unknown", "error")
         raise HTTPException(status_code=503, detail=f"Search failed: {e}") from e
+
+
+@app.post("/v1/graph/traverse", response_model=GraphTraverseResponse)
+async def graph_traverse_endpoint(
+    request: GraphTraverseRequest,
+    ctx: TenantContext = Depends(require_tenant_context),
+) -> GraphTraverseResponse:
+    """Bounded 1-2 hop graph traversal across graph_edges and entity_edges (S2.3)."""
+    start = time.monotonic()
+    access_log.note_namespace(request.namespace)
+    namespace_id = await resolve_namespace_selector(ctx, request.namespace)
+    try:
+        neighbor_chunks, entity_nodes, edges = await traverse_graph(
+            namespace_id=namespace_id,
+            seed_chunk_ids=request.seed_chunk_ids,
+            seed_entity_names=request.seed_entity_names,
+            seed_object_ids=request.seed_object_ids,
+            max_hops=request.max_hops,
+            edge_types=request.edge_types,
+            limit=request.limit,
+        )
+        elapsed_ms = (time.monotonic() - start) * 1000.0
+        metrics.observe_stage_ms("graph", elapsed_ms)
+        metrics.inc_graph_traverse("ok")
+        return GraphTraverseResponse(
+            namespace=request.namespace,
+            neighbor_chunks=[GraphNeighborChunk(**c) for c in neighbor_chunks],
+            entities=[GraphEntityNode(**e) for e in entity_nodes],
+            edges=[GraphTraverseEdge(**e) for e in edges],
+            telemetry=SearchTelemetry(
+                graph_ms=round(elapsed_ms, 2),
+                total_ms=round(elapsed_ms, 2),
+                chunks_scanned=len(neighbor_chunks),
+            ),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        metrics.inc_graph_traverse("error")
+        raise HTTPException(status_code=503, detail=f"Graph traverse failed: {e}") from e
+
+
+@app.post("/v1/book-package/ingest", response_model=BookPackageIngestResponse)
+async def book_package_ingest_endpoint(
+    request: BookPackageIngestRequest,
+    capability: NamespaceCapability = Depends(require_feeder_capability),
+) -> BookPackageIngestResponse:
+    """Native book-package/2 bounded batch ingestion (S2.4)."""
+    access_log.note_namespace(request.namespace)
+    if request.namespace not in capability.namespaces:
+        raise HTTPException(status_code=403, detail="namespace outside feeder scope")
+    try:
+        return await ingest_book_package(request)
+    except BatchIndexLimitError as exc:
+        metrics.inc_ingest_request("book_package", "error")
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as e:
+        metrics.inc_ingest_request("book_package", "error")
+        logger.exception("Book-package ingest failed for %s", request.package_id)
+        raise HTTPException(status_code=503, detail=f"Book-package ingest failed: {type(e).__name__}: {e}") from e
 
 
 @app.post("/v1/fetch", response_model=FetchResponse)

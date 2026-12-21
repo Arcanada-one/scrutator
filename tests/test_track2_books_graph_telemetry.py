@@ -1,0 +1,606 @@
+"""Focused tests for Track 2 (S2.1–S2.6): indexed sparse, filter unification, graph RRF,
+book-package/2 ingest, page-anchor citations, and telemetry / Prometheus metrics.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from scrutator.auth.capabilities import NamespaceCapability
+from scrutator.auth.models import TenantContext
+from scrutator.chunker.engine import chunk_document
+from scrutator.chunker.splitters import _hard_split, extract_page_numbers
+from scrutator.config import settings
+from scrutator.db.models import (
+    BookDocumentSlice,
+    BookPackageIngestRequest,
+    BookPackageManifest,
+    BookPackageObject,
+    BookPackageRelation,
+    GraphTraverseRequest,
+    SearchRequest,
+    SearchResult,
+)
+from scrutator.health import app
+from scrutator.ltm.models import IngestRequest, StructuredGraph, StructuredGraphEdge, StructuredGraphEntity
+from scrutator.ltm.router import ingest as ltm_ingest
+from scrutator.search.book_ingest import ingest_book_package
+from scrutator.search.searcher import search
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CHUNK_1 = "11111111-1111-4111-8111-111111111111"
+CHUNK_2 = "22222222-2222-4222-8222-222222222222"
+CHUNK_3 = "33333333-3333-4333-8333-333333333333"
+
+
+def _make_pool_mock(conn: AsyncMock) -> MagicMock:
+    tx = MagicMock()
+    tx.__aenter__ = AsyncMock(return_value=None)
+    tx.__aexit__ = AsyncMock(return_value=False)
+    conn.transaction = MagicMock(return_value=tx)
+    conn.fetchval = AsyncMock(return_value="force_custom_plan")
+    pool = MagicMock()
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=conn)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    pool.acquire.return_value = cm
+    pool.get_size.return_value = 4
+    pool.get_idle_size.return_value = 3
+    return pool
+
+
+# ── S2.1: Indexed sparse_postings + use_sparse ───────────────────────
+
+
+def test_schema_declares_indexed_sparse_postings_and_metadata_indexes():
+    schema = (REPO_ROOT / "src/scrutator/db/schema.sql").read_text()
+    assert "CREATE TABLE IF NOT EXISTS sparse_postings" in schema
+    assert "PRIMARY KEY (namespace_id, token, chunk_id)" in schema
+    assert "ON sparse_postings(namespace_id, token, weight DESC)" in schema
+    assert "idx_chunks_meta_package_id" in schema
+    assert "idx_chunks_meta_book_id" in schema
+    assert "idx_chunks_meta_object_type" in schema
+    assert "idx_chunks_meta_object_id" in schema
+    assert "idx_chunks_meta_page_start" in schema
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_uses_indexed_sparse_postings_not_jsonb_scan():
+    from scrutator.db.repository import hybrid_search
+
+    conn = AsyncMock()
+    conn.fetch.return_value = []
+    pool = _make_pool_mock(conn)
+
+    with patch("scrutator.db.repository.get_pool", new_callable=AsyncMock, return_value=pool):
+        await hybrid_search(
+            query_embedding=[0.1] * 1024,
+            query_text="quantum entanglement",
+            namespace_id=7,
+            query_sparse={"quantum": 1.8, "entanglement": 2.4},
+        )
+
+    sql = conn.fetch.call_args[0][0]
+    params = conn.fetch.call_args[0][1:]
+    assert "FROM sparse_postings sp" in sql
+    assert "unnest($6::text[], $7::real[])" in sql
+    assert "sp.namespace_id = $2" in sql
+    assert "jsonb_each_text" not in sql
+    assert "FROM sparse_vectors" not in sql
+    assert params[5] == ["quantum", "entanglement"]
+    assert params[6] == [1.8, 2.4]
+
+
+@pytest.mark.asyncio
+async def test_search_use_sparse_false_skips_sparse_embedding():
+    with (
+        patch("scrutator.search.searcher.embed_single", new_callable=AsyncMock, return_value=[0.1] * 1024),
+        patch("scrutator.search.searcher.embed_sparse", new_callable=AsyncMock) as mock_sparse,
+        patch("scrutator.search.searcher.hybrid_search", new_callable=AsyncMock, return_value=[]) as mock_hybrid,
+    ):
+        resp = await search(query="hello", namespace_id=1, use_sparse=False)
+
+    mock_sparse.assert_not_awaited()
+    assert mock_hybrid.await_args.kwargs["query_sparse"] is None
+    assert resp.telemetry is not None
+    assert resp.telemetry.rrf_mode == "2way"
+    assert resp.telemetry.sparse_ms == 0.0
+
+
+# ── S2.2: Filter unification (project, source_type, structured metadata) ──
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_applies_project_source_type_and_book_filters_in_all_ctes():
+    from scrutator.db.repository import hybrid_search
+
+    conn = AsyncMock()
+    conn.fetch.return_value = []
+    pool = _make_pool_mock(conn)
+
+    with patch("scrutator.db.repository.get_pool", new_callable=AsyncMock, return_value=pool):
+        await hybrid_search(
+            query_embedding=[0.1] * 1024,
+            query_text="ethics",
+            namespace_id=3,
+            query_sparse={"ethics": 1.2},
+            project="books-proj",
+            source_type="book_object",
+            package_id="pkg-001",
+            book_id="book-001",
+            object_types=["fact", "claim"],
+            page_min=10,
+            page_max=25,
+        )
+
+    sql = conn.fetch.call_args[0][0]
+    for cte in ("semantic AS (", "fulltext AS (", "sparse_match AS ("):
+        cte_idx = sql.find(cte)
+        assert cte_idx != -1, cte
+        limit_idx = sql.find("LIMIT $3", cte_idx)
+        segment = sql[cte_idx:limit_idx]
+        assert "c.project_id =" in segment
+        assert "c.source_type =" in segment
+        assert "c.metadata->>'package_id'" in segment
+        assert "c.metadata->>'book_id'" in segment
+        assert "c.metadata->>'object_type' = ANY" in segment
+        assert "page_end" in segment
+        assert "page_start" in segment
+
+
+@pytest.mark.asyncio
+async def test_source_type_retains_sparse_and_colbert_rerank():
+    candidate = SearchResult(
+        chunk_id=CHUNK_1,
+        content="Page 12 fact about thermodynamics.",
+        source_path="books/pkg-1/objects/obj-1",
+        source_type="book_object",
+        chunk_index=0,
+        score=0.03,
+        namespace="arcanada-books-kb",
+        metadata={"package_id": "pkg-1", "object_id": "obj-1", "page_start": 12, "page_end": 12},
+    )
+    with (
+        patch.object(settings, "rerank_enabled", True),
+        patch("scrutator.search.searcher.embed_single", new_callable=AsyncMock, return_value=[0.1] * 1024),
+        patch("scrutator.search.searcher.embed_sparse", new_callable=AsyncMock, return_value=[{"thermo": 2.0}]) as sp,
+        patch("scrutator.search.searcher.hybrid_search", new_callable=AsyncMock, return_value=[candidate]) as hyb,
+        patch("scrutator.search.reranker.embed_colbert", new_callable=AsyncMock, return_value=[[[1.0] * 4]]),
+    ):
+        resp = await search(query="thermodynamics", namespace_id=5, source_type="book_object", project="p1")
+
+    sp.assert_awaited_once()
+    assert hyb.await_args.kwargs["source_type"] == "book_object"
+    assert hyb.await_args.kwargs["project"] == "p1"
+    assert resp.results[0].citation is not None
+    assert resp.results[0].citation.score_kind == "colbert_rerank"
+    assert resp.results[0].citation.page_start == 12
+    assert resp.results[0].citation.package_id == "pkg-1"
+    assert resp.results[0].citation.object_id == "obj-1"
+    assert resp.telemetry is not None
+    assert resp.telemetry.rerank_used is True
+
+
+def test_search_request_rejects_inverted_page_range():
+    with pytest.raises(ValueError, match="page_max must be >= page_min"):
+        SearchRequest(query="hello", page_min=50, page_max=10)
+
+
+# ── S2.3: Graph anchoring, /v1/graph/traverse, and 4-way RRF ─────────
+
+
+def test_structured_graph_edge_allows_arbitrary_weight_and_provenance():
+    edge = StructuredGraphEdge(
+        source="A",
+        target="B",
+        relation="supports",
+        weight=0.75,
+        source_chunk_id=CHUNK_2,
+        object_id="obj-42",
+        page_number=17,
+        evidence="Quoted evidence on page 17",
+        properties={"confidence": "high"},
+    )
+    assert edge.weight == pytest.approx(0.75)
+    assert edge.source_chunk_id == CHUNK_2
+    assert edge.object_id == "obj-42"
+    assert edge.page_number == 17
+    assert edge.evidence == "Quoted evidence on page 17"
+
+    # Paginated append batch may reference entities from earlier batches
+    graph = StructuredGraph(
+        schema_version=1,
+        content_hash="b" * 64,
+        entities=[],
+        edges=[edge],
+        batch_index=1,
+        batch_total=3,
+        append=True,
+    )
+    assert graph.append is True
+
+
+@pytest.mark.asyncio
+async def test_ltm_structured_ingest_resolves_explicit_chunk_and_object_anchors():
+    req = IngestRequest(
+        content="Multi-chunk document",
+        source_path="books/doc.md",
+        namespace="arcanada-books-kb",
+        structured_graph=StructuredGraph(
+            schema_version=1,
+            content_hash="c" * 64,
+            entities=[
+                StructuredGraphEntity(name="E1", entity_type="fact", object_id="obj-1"),
+                StructuredGraphEntity(name="E2", entity_type="fact", source_chunk_id=CHUNK_3),
+            ],
+            edges=[
+                StructuredGraphEdge(
+                    source="E1", target="E2", relation="supports", weight=0.88, page_number=5, evidence="p5"
+                )
+            ],
+        ),
+    )
+    cap = NamespaceCapability(namespaces=frozenset({"arcanada-books-kb"}))
+    with (
+        patch("scrutator.ltm.router.repository.get_namespace_id", new_callable=AsyncMock, return_value=9),
+        patch("scrutator.ltm.router.repository.get_structured_graph_hash", new_callable=AsyncMock, return_value=None),
+        patch("scrutator.ltm.router.repository.create_ltm_job", new_callable=AsyncMock, return_value="job-1"),
+        patch("scrutator.ltm.router.repository.update_ltm_job", new_callable=AsyncMock),
+        patch(
+            "scrutator.ltm.router.repository.get_source_graph_provenance",
+            new_callable=AsyncMock,
+            return_value={"entity_ids": [], "edge_ids": []},
+        ),
+        patch(
+            "scrutator.search.indexer.index_document",
+            new_callable=AsyncMock,
+            return_value=MagicMock(chunks_indexed=3),
+        ),
+        patch(
+            "scrutator.ltm.router.repository.get_chunk_ids_by_source",
+            new_callable=AsyncMock,
+            return_value=[CHUNK_1, CHUNK_2, CHUNK_3],
+        ),
+        patch(
+            "scrutator.ltm.router.repository.resolve_source_chunk_anchors",
+            new_callable=AsyncMock,
+            return_value=({"obj-1": CHUNK_2}, {5: CHUNK_3}),
+        ),
+        patch(
+            "scrutator.ltm.router.repository.apply_structured_graph",
+            new_callable=AsyncMock,
+            return_value={"entities_upserted": 2, "edges_upserted": 1, "idempotent_noop": False},
+        ) as mock_apply,
+    ):
+        await ltm_ingest(req, cap)
+
+    entities_arg = mock_apply.await_args.kwargs["entities"]
+    edges_arg = mock_apply.await_args.kwargs["edges"]
+    assert entities_arg[0]["source_chunk_id"] == CHUNK_2  # resolved from object_id, NOT CHUNK_1
+    assert entities_arg[1]["source_chunk_id"] == CHUNK_3  # explicit source_chunk_id
+    assert edges_arg[0]["source_chunk_id"] == CHUNK_3  # resolved from page_number=5, NOT CHUNK_1
+    assert edges_arg[0]["weight"] == pytest.approx(0.88)
+
+
+@pytest.mark.asyncio
+async def test_search_4way_rrf_with_graph_hops_fuses_neighbors_deterministically():
+    base_hit = SearchResult(
+        chunk_id=CHUNK_1,
+        content="Seed chunk content",
+        source_path="books/pkg-1/document.md",
+        source_type="markdown",
+        chunk_index=0,
+        score=1.0 / 61.0,
+        namespace="arcanada-books-kb",
+        metadata={"package_id": "pkg-1", "page_start": 1, "page_end": 2},
+    )
+    neighbor_hit = SearchResult(
+        chunk_id=CHUNK_2,
+        content="Graph neighbor content",
+        source_path="books/pkg-1/objects/obj-2",
+        source_type="book_object",
+        chunk_index=0,
+        score=0.0,
+        namespace="arcanada-books-kb",
+        metadata={"package_id": "pkg-1", "object_id": "obj-2", "page_start": 42, "page_end": 42},
+    )
+    with (
+        patch("scrutator.search.searcher.embed_single", new_callable=AsyncMock, return_value=[0.1] * 1024),
+        patch("scrutator.search.searcher.embed_sparse", new_callable=AsyncMock, return_value=[{"seed": 1.0}]),
+        patch("scrutator.search.searcher.hybrid_search", new_callable=AsyncMock, return_value=[base_hit]),
+        patch(
+            "scrutator.search.searcher.traverse_graph",
+            new_callable=AsyncMock,
+            return_value=(
+                [
+                    {
+                        "chunk_id": CHUNK_2,
+                        "source_path": "books/pkg-1/objects/obj-2",
+                        "source_type": "book_object",
+                        "chunk_index": 0,
+                        "hop_distance": 1,
+                        "score": 0.9,
+                    }
+                ],
+                [],
+                [],
+            ),
+        ),
+        patch("scrutator.search.searcher.fetch_chunks_by_ids", new_callable=AsyncMock, return_value=[neighbor_hit]),
+    ):
+        resp = await search(query="seed query", namespace_id=5, limit=5, graph_hops=2, graph_weight=1.0)
+
+    assert resp.total == 2
+    assert [r.chunk_id for r in resp.results] == [CHUNK_1, CHUNK_2]
+    assert resp.results[1].score == pytest.approx(1.0 / 61.0)
+    assert resp.results[1].citation is not None
+    assert resp.results[1].citation.graph_hop == 1
+    assert resp.results[1].citation.page_start == 42
+    assert resp.telemetry is not None
+    assert resp.telemetry.rrf_mode == "4way"
+    assert resp.telemetry.graph_ms >= 0.0
+    assert resp.telemetry.chunks_scanned == 2
+
+
+def test_graph_traverse_endpoint_respects_acl_and_returns_telemetry():
+    ctx = TenantContext(
+        principal_id="reader-1",
+        principal_type="service",
+        allowed_namespace_ids=frozenset({5}),
+        allowed_namespace_names=frozenset({"arcanada-books-kb"}),
+        scopes=frozenset({"kb:ltm.read"}),
+    )
+    app.dependency_overrides = {}
+    from scrutator.auth.dependency import require_tenant_context
+
+    app.dependency_overrides[require_tenant_context] = lambda: ctx
+    try:
+        with (
+            patch("scrutator.health.resolve_namespace_selector", new_callable=AsyncMock, return_value=5),
+            patch(
+                "scrutator.health.traverse_graph",
+                new_callable=AsyncMock,
+                return_value=(
+                    [
+                        {
+                            "chunk_id": CHUNK_2,
+                            "source_path": "books/pkg-1/objects/obj-2",
+                            "source_type": "book_object",
+                            "chunk_index": 0,
+                            "hop_distance": 1,
+                            "score": 0.9,
+                            "object_id": "obj-2",
+                            "page_start": 42,
+                            "page_end": 42,
+                            "package_id": "pkg-1",
+                        }
+                    ],
+                    [
+                        {
+                            "entity_id": CHUNK_3,
+                            "name": "pkg-1:obj-2",
+                            "entity_type": "fact",
+                            "source_chunk_id": CHUNK_2,
+                            "hop_distance": 1,
+                            "properties": {},
+                        }
+                    ],
+                    [
+                        {
+                            "source_id": CHUNK_1,
+                            "target_id": CHUNK_2,
+                            "edge_type": "supports",
+                            "weight": 0.9,
+                            "hop_distance": 1,
+                            "kind": "chunk",
+                            "evidence": "p42",
+                        }
+                    ],
+                ),
+            ),
+            TestClient(app) as client,
+        ):
+            r = client.post(
+                "/v1/graph/traverse",
+                json={
+                    "namespace": "arcanada-books-kb",
+                    "seed_chunk_ids": [CHUNK_1],
+                    "max_hops": 2,
+                    "edge_types": ["supports"],
+                    "limit": 20,
+                },
+            )
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["namespace"] == "arcanada-books-kb"
+        assert len(data["neighbor_chunks"]) == 1
+        assert data["neighbor_chunks"][0]["chunk_id"] == CHUNK_2
+        assert data["neighbor_chunks"][0]["hop_distance"] == 1
+        assert len(data["entities"]) == 1
+        assert len(data["edges"]) == 1
+        assert data["telemetry"]["chunks_scanned"] == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_graph_traverse_request_requires_at_least_one_seed():
+    with pytest.raises(ValueError, match="at least one of"):
+        GraphTraverseRequest(namespace="arcanada-books-kb")
+
+
+# ── S2.4: Page anchors + native book-package/2 ingest ────────────────
+
+
+def test_chunker_parses_canonical_and_legacy_page_anchors_without_splitting_mid_anchor():
+    doc = (
+        "# Chapter 1\n\n"
+        '<a id="p0001"></a>\n'
+        "First page intro text.\n\n"
+        '<a id="p0002"></a>\n'
+        "Second page continuation.\n\n"
+        "## Section 1.2\n\n"
+        "Text continuing on page two before page three.\n\n"
+        "<!-- page: 3 -->\n"
+        "Third page legacy comment anchor.\n"
+    )
+    res = chunk_document(doc, source_path="books/pkg-1/document.md", source_type="markdown")
+    assert len(res.chunks) == 2
+    assert res.chunks[0].metadata.page_start == 1
+    assert res.chunks[0].metadata.page_end == 2
+    assert res.chunks[1].metadata.page_start == 2
+    assert res.chunks[1].metadata.page_end == 3
+
+    # Verify _hard_split never slices inside a <a id="pNNNN"></a> anchor
+    dense_text = ("word " * 8) + '<a id="p0042"></a>' + ("word " * 8)
+    parts = _hard_split(dense_text, max_tokens=10)
+    assert all(extract_page_numbers(p) == [42] or "<a id=" not in p for p in parts), (
+        f"anchor was split across chunks: {parts}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_book_package_ingest_anchors_relations_to_exact_object_chunks():
+    req = BookPackageIngestRequest(
+        namespace="arcanada-books-kb",
+        package_id="pkg-example-001",
+        manifest=BookPackageManifest(
+            schema_version="book-package/2",
+            book_id="book-example-001",
+            title="Example Book",
+            language="en",
+            content_sha256="sha256:" + "a" * 64,
+        ),
+        batch_index=0,
+        batch_total=1,
+        document_slices=[
+            BookDocumentSlice(
+                source_path="books/pkg-example-001/document.md#part-0",
+                content='# Intro\n<a id="p0001"></a>\nPage one content.\n<a id="p0002"></a>\nPage two.',
+            )
+        ],
+        objects=[
+            BookPackageObject(object_id="obj-001", object_type="fact", page=1, content="Fact one"),
+            BookPackageObject(object_id="obj-002", object_type="claim", page=2, content="Claim two"),
+        ],
+        relations=[
+            BookPackageRelation(
+                source_object_id="obj-001",
+                target_object_id="obj-002",
+                relation="supports",
+                weight=0.9,
+                page=1,
+                evidence="Page 1 supports claim on page 2",
+            ),
+            BookPackageRelation(
+                source_object_id="obj-001",
+                target_object_id="obj-missing",
+                relation="refutes",
+                weight=0.5,
+            ),
+        ],
+    )
+
+    persisted_chunks: list[dict] = []
+
+    async def fake_replace(chunks, embeddings, sparse_weights, namespace_id, project_id=None, **_kw):
+        persisted_chunks.extend(chunks)
+        return len(chunks)
+
+    with (
+        patch("scrutator.search.book_ingest.upsert_namespace", new_callable=AsyncMock, return_value=11),
+        patch(
+            "scrutator.search.book_ingest._embed_single_document",
+            new_callable=AsyncMock,
+            side_effect=lambda texts: ([[0.1] * 1024 for _ in texts], [{"t": 1.0} for _ in texts]),
+        ),
+        patch("scrutator.search.book_ingest.replace_source_chunks_atomic", side_effect=fake_replace),
+        patch("scrutator.search.book_ingest.resolve_book_object_chunks", new_callable=AsyncMock, return_value={}),
+        patch(
+            "scrutator.search.book_ingest.upsert_book_relations", new_callable=AsyncMock, return_value=1
+        ) as mock_upsert_rels,
+    ):
+        resp = await ingest_book_package(req)
+
+    assert resp.package_id == "pkg-example-001"
+    assert resp.namespace == "arcanada-books-kb"
+    assert resp.chunks_indexed == 3  # 1 document slice chunk + 2 object chunks
+    assert resp.objects_indexed == 2
+    assert resp.edges_indexed == 1
+    assert resp.unresolved_relations == 1
+    assert len(resp.doc_ids) == 3
+    assert "books/pkg-example-001/document.md#part-0" in resp.content_hashes
+
+    # Verify exact object chunk anchoring (never document slice chunk_ids[0])
+    doc_chunk_id = persisted_chunks[0]["id"]
+    obj1_chunk_id = persisted_chunks[1]["id"]
+    obj2_chunk_id = persisted_chunks[2]["id"]
+    assert persisted_chunks[0]["metadata"]["page_start"] == 1
+    assert persisted_chunks[0]["metadata"]["page_end"] == 2
+    assert persisted_chunks[1]["source_type"] == "book_object"
+    assert persisted_chunks[1]["metadata"]["object_id"] == "obj-001"
+
+    rels_passed = mock_upsert_rels.await_args.kwargs["relations"]
+    assert len(rels_passed) == 1
+    assert rels_passed[0]["source_chunk_id"] == obj1_chunk_id
+    assert rels_passed[0]["target_chunk_id"] == obj2_chunk_id
+    assert rels_passed[0]["source_chunk_id"] != doc_chunk_id
+
+
+def test_book_package_ingest_endpoint_enforces_feeder_namespace_scope():
+    from scrutator.auth.capabilities import require_feeder_capability
+
+    app.dependency_overrides[require_feeder_capability] = lambda: NamespaceCapability(
+        namespaces=frozenset({"other-ns"})
+    )
+    try:
+        with TestClient(app) as client:
+            r = client.post(
+                "/v1/book-package/ingest",
+                json={
+                    "namespace": "arcanada-books-kb",
+                    "package_id": "pkg-1",
+                    "manifest": {
+                        "schema_version": "book-package/2",
+                        "book_id": "b-1",
+                        "title": "Book",
+                        "language": "en",
+                        "content_sha256": "sha256:" + "0" * 64,
+                    },
+                    "objects": [{"object_id": "o1", "object_type": "fact", "page": 1, "content": "hi"}],
+                },
+            )
+        assert r.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+
+# ── S2.6: Prometheus /metrics exposition ─────────────────────────────
+
+
+def test_metrics_endpoint_exposes_prometheus_text_format():
+    pool = _make_pool_mock(AsyncMock())
+    with (
+        patch("scrutator.health.get_pool", new_callable=AsyncMock, return_value=pool),
+        patch(
+            "scrutator.health.get_metrics_counts",
+            new_callable=AsyncMock,
+            return_value=({"arcanada-books-kb": 42}, 10, 25),
+        ),
+        TestClient(app) as client,
+    ):
+        r = client.get("/metrics")
+    assert r.status_code == 200
+    assert "text/plain" in r.headers["content-type"]
+    body = r.text
+    assert "# TYPE scrutator_search_stage_duration_seconds histogram" in body
+    assert "# TYPE scrutator_search_requests_total counter" in body
+    assert "# TYPE scrutator_ingest_requests_total counter" in body
+    assert "scrutator_db_pool_size 4" in body
+    assert "scrutator_db_pool_free 3" in body
+    assert 'scrutator_namespace_chunks{namespace="arcanada-books-kb"} 42' in body
+    assert "scrutator_graph_edges_total 10" in body
+    assert "scrutator_entity_edges_total 25" in body

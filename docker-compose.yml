@@ -9,7 +9,7 @@ services:
     x-exposure-expires: "2026-12-03"
     env_file: .env
     environment:
-      SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED: "${SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED:-false}"
+      SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED: "${SCRUTATOR_EMBEDDING_DENSE_SPARSE_ENABLED:-true}"
       # Dedicated bounded corpus written by the existing feeder credential.
       # Preserve every operator-configured namespace and append only this scope.
       #
@@ -85,8 +85,15 @@ services:
       # One more PROJECTED-CORPUS scope (2026-12-06, Muneral 8c95b307): custodium-arcana. Projects/Custodium Arcana/ routes to it
       # and the live projection lists it, so every kb-reconcile run on prd ends `missing_namespace_grants=custodium-arcana`.
       # Paired arcanada-workspace change adds it to dev-tools/kb-feeder/deploy/authoritative-namespaces.txt.
-      SCRUTATOR_FEEDER_NAMESPACES: "${SCRUTATOR_FEEDER_NAMESPACES:-},self-improvement,arcanada-design-system,skills,talomnia,kc2-store,governance,decisions,lessons,research,history-datarim,unreviewed,collective,contract-place,conversion-arcana,prime-agent,doclab-arcana,contracts,integrations,universal-program,knowledge-contract,road-mapmd,mail-arcana,collective-mailbox,custodium-arcana"
-      SCRUTATOR_ROLLBACK_NAMESPACES: "${SCRUTATOR_ROLLBACK_NAMESPACES:-},skills"
+      # One RUNTIME-ONLY book corpus scope (2026-12-21, Muneral c54ab6a0): arcanada-books-kb.
+      # Ingested exclusively through Custodium MCP (POST /v1/book-package/ingest, book-package/2 bundles).
+      # `evidence_exact_bytes` remains opt-in per-namespace (default false for arcanada-books-kb): book slices
+      # carry deterministic `<a id="pNNNN"></a>` page anchors and `section.doc_content_hash` without duplicating
+      # multi-MB raw book bodies in `evidence_documents`. Enable via SCRUTATOR_EVIDENCE_EXACT_NAMESPACES only if
+      # whole-slice exact byte verification is explicitly required for POST /v1/fetch.
+      SCRUTATOR_FEEDER_NAMESPACES: "${SCRUTATOR_FEEDER_NAMESPACES:-},self-improvement,arcanada-design-system,skills,talomnia,kc2-store,governance,decisions,lessons,research,history-datarim,unreviewed,collective,contract-place,conversion-arcana,prime-agent,doclab-arcana,contracts,integrations,universal-program,knowledge-contract,road-mapmd,mail-arcana,collective-mailbox,custodium-arcana,arcanada-books-kb"
+      SCRUTATOR_LTM_WRITER_NAMESPACES: "${SCRUTATOR_LTM_WRITER_NAMESPACES:-},arcanada-books-kb"
+      SCRUTATOR_ROLLBACK_NAMESPACES: "${SCRUTATOR_ROLLBACK_NAMESPACES:-},skills,arcanada-books-kb"
     restart: unless-stopped
     volumes:
       - scrutator-logs:/app/logs

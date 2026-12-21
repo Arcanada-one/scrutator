@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
 from enum import StrEnum
@@ -24,6 +25,9 @@ class StructuredGraphEntity(BaseModel):
     entity_type: str
     description: str | None = None
     properties: dict[str, Any] = Field(default_factory=dict)
+    source_chunk_id: str | None = None
+    object_id: str | None = None
+    page_number: int | None = Field(default=None, ge=0)
 
     @field_validator("name", "entity_type")
     @classmethod
@@ -41,14 +45,19 @@ class StructuredGraphEdge(BaseModel):
     source: str
     target: str
     relation: str
-    weight: Literal[1.0] = 1.0
+    weight: float = 1.0
+    source_chunk_id: str | None = None
+    object_id: str | None = None
+    page_number: int | None = Field(default=None, ge=0)
+    evidence: str | None = None
+    properties: dict[str, Any] | None = None
 
     @field_validator("weight", mode="before")
     @classmethod
-    def weight_is_exactly_one(cls, v: object) -> float:
-        if isinstance(v, bool) or not isinstance(v, int | float) or v != 1.0:
-            raise ValueError("weight must equal 1.0")
-        return 1.0
+    def weight_is_finite_number(cls, v: object) -> float:
+        if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(float(v)) or float(v) < 0.0:
+            raise ValueError("weight must be a finite non-negative number")
+        return float(v)
 
     @field_validator("source", "target")
     @classmethod
@@ -75,15 +84,21 @@ class StructuredGraph(BaseModel):
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     entities: list[StructuredGraphEntity] = Field(default_factory=list, max_length=_MAX_STRUCTURED_ENTITIES)
     edges: list[StructuredGraphEdge] = Field(default_factory=list, max_length=_MAX_STRUCTURED_EDGES)
+    batch_index: int = Field(default=0, ge=0)
+    batch_total: int = Field(default=1, ge=1)
+    append: bool = False
 
     @model_validator(mode="after")
     def validate_references(self) -> StructuredGraph:
+        if self.batch_index >= self.batch_total:
+            raise ValueError("batch_index must be < batch_total")
         names = [entity.name for entity in self.entities]
         if len(names) != len(set(names)):
             raise ValueError("entity names must be unique")
-        declared = set(names)
-        if any(edge.source not in declared or edge.target not in declared for edge in self.edges):
-            raise ValueError("edge endpoints must reference declared entities")
+        if not self.append:
+            declared = set(names)
+            if any(edge.source not in declared or edge.target not in declared for edge in self.edges):
+                raise ValueError("edge endpoints must reference declared entities")
         return self
 
 

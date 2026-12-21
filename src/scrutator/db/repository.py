@@ -115,8 +115,34 @@ async def insert_chunks(
     return inserted
 
 
+async def _sync_sparse_postings(
+    conn: Any,
+    namespace_id: int,
+    chunk_id: Any,
+    weights: dict[str, float],
+) -> None:
+    """Keep indexed sparse_postings in sync with sparse_vectors for one chunk."""
+    await conn.execute("DELETE FROM sparse_postings WHERE chunk_id = $1::uuid", chunk_id)
+    if weights:
+        tokens = list(weights.keys())
+        vals = [float(v) for v in weights.values()]
+        await conn.execute(
+            """
+            INSERT INTO sparse_postings (namespace_id, token, chunk_id, weight)
+            SELECT $1, t.token, $2::uuid, t.weight
+            FROM unnest($3::text[], $4::real[]) AS t(token, weight)
+            ON CONFLICT (namespace_id, token, chunk_id)
+            DO UPDATE SET weight = EXCLUDED.weight
+            """,
+            namespace_id,
+            chunk_id,
+            tokens,
+            vals,
+        )
+
+
 async def insert_sparse_vectors(chunk_ids: list[str], sparse_weights: list[dict[str, float]]) -> int:
-    """Insert sparse vectors for chunks. ON CONFLICT → update. Returns count."""
+    """Insert sparse vectors and indexed sparse_postings for chunks. Returns count."""
     if not chunk_ids:
         return 0
     pool = await get_pool()
@@ -133,6 +159,23 @@ async def insert_sparse_vectors(chunk_ids: list[str], sparse_weights: list[dict[
                 chunk_id,
                 json.dumps(weights),
             )
+            await conn.execute("DELETE FROM sparse_postings WHERE chunk_id = $1::uuid", chunk_id)
+            if weights:
+                tokens = list(weights.keys())
+                vals = [float(v) for v in weights.values()]
+                await conn.execute(
+                    """
+                    INSERT INTO sparse_postings (namespace_id, token, chunk_id, weight)
+                    SELECT c.namespace_id, t.token, c.id, t.weight
+                    FROM chunks c, unnest($2::text[], $3::real[]) AS t(token, weight)
+                    WHERE c.id = $1::uuid
+                    ON CONFLICT (namespace_id, token, chunk_id)
+                    DO UPDATE SET weight = EXCLUDED.weight
+                    """,
+                    chunk_id,
+                    tokens,
+                    vals,
+                )
             inserted += 1
     return inserted
 
@@ -333,6 +376,7 @@ async def replace_source_chunks_atomic(
                 chunk_id,
                 json.dumps(weights),
             )
+            await _sync_sparse_postings(conn, namespace_id, chunk_id, weights)
     return len(chunks)
 
 
@@ -405,6 +449,7 @@ async def apply_structured_graph(
     source_chunk_id: str | None = None,
     prior_entity_ids: list[str] | None = None,
     prior_edge_ids: list[int] | None = None,
+    append: bool = False,
 ) -> dict[str, int | bool]:
     """Atomically upsert and converge a deterministic graph for one source."""
     pool = await get_pool()
@@ -419,7 +464,7 @@ async def apply_structured_graph(
             namespace_id,
             source_path,
         )
-        if current_hash == content_hash:
+        if not append and current_hash == content_hash:
             return {"entities_upserted": 0, "edges_upserted": 0, "idempotent_noop": True}
 
         # Seed provenance captured before chunk replacement, including legacy rows
@@ -460,6 +505,12 @@ async def apply_structured_graph(
 
         entity_ids_by_name: dict[str, str] = {}
         for entity in entities:
+            entity_chunk_id = entity.get("source_chunk_id") or source_chunk_id
+            entity_props = dict(entity.get("properties") or {})
+            if entity.get("object_id") is not None:
+                entity_props.setdefault("object_id", entity["object_id"])
+            if entity.get("page_number") is not None:
+                entity_props.setdefault("page_number", entity["page_number"])
             row = await conn.fetchrow(
                 """
                 INSERT INTO entities (
@@ -478,8 +529,8 @@ async def apply_structured_graph(
                 entity["name"],
                 entity["entity_type"],
                 entity.get("description"),
-                json.dumps(entity.get("properties") or {}),
-                source_chunk_id,
+                json.dumps(entity_props),
+                entity_chunk_id,
             )
             entity_id = row["id"]
             entity_ids_by_name[entity["name"]] = entity_id
@@ -498,26 +549,61 @@ async def apply_structured_graph(
                 namespace_id,
                 source_path,
                 content_hash,
-                source_chunk_id,
+                entity_chunk_id,
             )
+
+        # In append mode (paginated batches beyond 5,000 edges), resolve any entity
+        # names persisted by earlier batches in the same namespace.
+        if append and edges:
+            missing_names = sorted(
+                {name for edge in edges for name in (edge["source"], edge["target"]) if name not in entity_ids_by_name}
+            )
+            if missing_names:
+                existing_rows = await conn.fetch(
+                    """
+                    SELECT name, id::text AS id
+                    FROM entities
+                    WHERE namespace_id = $1 AND name = ANY($2::text[])
+                    """,
+                    namespace_id,
+                    missing_names,
+                )
+                for r in existing_rows:
+                    entity_ids_by_name[r["name"]] = r["id"]
 
         edge_ids: list[int] = []
         for edge in edges:
+            src_eid = entity_ids_by_name.get(edge["source"])
+            tgt_eid = entity_ids_by_name.get(edge["target"])
+            if not src_eid or not tgt_eid:
+                continue
+            edge_chunk_id = edge.get("source_chunk_id") or source_chunk_id
+            edge_weight = float(edge.get("weight", 1.0))
+            edge_props: dict[str, Any] = dict(edge.get("properties") or {})
+            if edge.get("evidence") is not None:
+                edge_props["evidence"] = edge["evidence"]
+            if edge.get("object_id") is not None:
+                edge_props.setdefault("object_id", edge["object_id"])
+            if edge.get("page_number") is not None:
+                edge_props.setdefault("page_number", edge["page_number"])
             row = await conn.fetchrow(
                 """
                 INSERT INTO entity_edges (
-                    source_entity_id, target_entity_id, relation, weight, source_chunk_id
-                ) VALUES ($1::uuid, $2::uuid, $3, 1.0, $4::uuid)
+                    source_entity_id, target_entity_id, relation, weight, properties, source_chunk_id
+                ) VALUES ($1::uuid, $2::uuid, $3, $4, $5::jsonb, $6::uuid)
                 ON CONFLICT (source_entity_id, target_entity_id, relation)
                 DO UPDATE SET
-                    weight = 1.0,
+                    weight = EXCLUDED.weight,
+                    properties = COALESCE(entity_edges.properties, '{}'::jsonb) || EXCLUDED.properties,
                     source_chunk_id = COALESCE(EXCLUDED.source_chunk_id, entity_edges.source_chunk_id)
                 RETURNING id
                 """,
-                entity_ids_by_name[edge["source"]],
-                entity_ids_by_name[edge["target"]],
+                src_eid,
+                tgt_eid,
                 edge["relation"],
-                source_chunk_id,
+                edge_weight,
+                json.dumps(edge_props),
+                edge_chunk_id,
             )
             edge_id = row["id"]
             edge_ids.append(edge_id)
@@ -536,43 +622,44 @@ async def apply_structured_graph(
                 namespace_id,
                 source_path,
                 content_hash,
-                source_chunk_id,
+                edge_chunk_id,
             )
 
-        current_entity_ids = list(entity_ids_by_name.values())
-        await conn.execute(
-            """
-            DELETE FROM entity_sources
-            WHERE namespace_id = $1 AND source_path = $2
-              AND NOT (entity_id = ANY($3::uuid[]))
-            """,
-            namespace_id,
-            source_path,
-            current_entity_ids,
-        )
-        removed_edge_rows = await conn.fetch(
-            """
-            DELETE FROM entity_edge_sources
-            WHERE namespace_id = $1 AND source_path = $2
-              AND NOT (edge_id = ANY($3::int[]))
-            RETURNING edge_id
-            """,
-            namespace_id,
-            source_path,
-            edge_ids,
-        )
-        removed_edge_ids = [row["edge_id"] for row in removed_edge_rows]
-        if removed_edge_ids:
+        if not append:
+            current_entity_ids = list(entity_ids_by_name.values())
             await conn.execute(
                 """
-                DELETE FROM entity_edges ee
-                WHERE ee.id = ANY($1::int[])
-                  AND NOT EXISTS (
-                      SELECT 1 FROM entity_edge_sources ees WHERE ees.edge_id = ee.id
-                  )
+                DELETE FROM entity_sources
+                WHERE namespace_id = $1 AND source_path = $2
+                  AND NOT (entity_id = ANY($3::uuid[]))
                 """,
-                removed_edge_ids,
+                namespace_id,
+                source_path,
+                current_entity_ids,
             )
+            removed_edge_rows = await conn.fetch(
+                """
+                DELETE FROM entity_edge_sources
+                WHERE namespace_id = $1 AND source_path = $2
+                  AND NOT (edge_id = ANY($3::int[]))
+                RETURNING edge_id
+                """,
+                namespace_id,
+                source_path,
+                edge_ids,
+            )
+            removed_edge_ids = [row["edge_id"] for row in removed_edge_rows]
+            if removed_edge_ids:
+                await conn.execute(
+                    """
+                    DELETE FROM entity_edges ee
+                    WHERE ee.id = ANY($1::int[])
+                      AND NOT EXISTS (
+                          SELECT 1 FROM entity_edge_sources ees WHERE ees.edge_id = ee.id
+                      )
+                    """,
+                    removed_edge_ids,
+                )
 
         # Publish the hash only after every graph mutation succeeds.
         await conn.execute(
@@ -589,7 +676,7 @@ async def apply_structured_graph(
         )
         return {
             "entities_upserted": len(entities),
-            "edges_upserted": len(edges),
+            "edges_upserted": len(edge_ids),
             "idempotent_noop": False,
         }
 
@@ -778,6 +865,68 @@ def _generation_cte(generation: GenerationEligibility | None, start_index: int) 
     return eligibility_cte(generation, start_index)
 
 
+def _build_hybrid_filter_clauses(
+    *,
+    start_idx: int,
+    maturity: str | None = None,
+    project: str | None = None,
+    source_type: str | None = None,
+    package_id: str | None = None,
+    book_id: str | None = None,
+    object_types: list[str] | None = None,
+    page_min: int | None = None,
+    page_max: int | None = None,
+) -> tuple[str, list[Any]]:
+    """Build parameterized WHERE clauses applied identically across every candidate CTE."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    idx = start_idx
+
+    if maturity is not None:
+        clauses.append(f"AND c.metadata->>'maturity' = ANY(${idx}::text[])")
+        params.append(_maturity_values_for_floor(maturity))
+        idx += 1
+
+    if project is not None:
+        clauses.append(
+            f"AND c.project_id = (SELECT p.id FROM projects p WHERE p.namespace_id = $2 AND p.name = ${idx})"
+        )
+        params.append(project)
+        idx += 1
+
+    if source_type is not None:
+        clauses.append(f"AND c.source_type = ${idx}")
+        params.append(source_type)
+        idx += 1
+
+    if package_id is not None:
+        clauses.append(f"AND c.metadata->>'package_id' = ${idx}")
+        params.append(package_id)
+        idx += 1
+
+    if book_id is not None:
+        clauses.append(f"AND c.metadata->>'book_id' = ${idx}")
+        params.append(book_id)
+        idx += 1
+
+    if object_types:
+        clauses.append(f"AND c.metadata->>'object_type' = ANY(${idx}::text[])")
+        params.append(list(object_types))
+        idx += 1
+
+    if page_min is not None:
+        clauses.append(f"AND COALESCE((c.metadata->>'page_end')::int, (c.metadata->>'page_start')::int) >= ${idx}")
+        params.append(page_min)
+        idx += 1
+
+    if page_max is not None:
+        clauses.append(f"AND (c.metadata->>'page_start')::int <= ${idx}")
+        params.append(page_max)
+        idx += 1
+
+    return ("\n                      ".join(clauses), params)
+
+
 async def hybrid_search(
     query_embedding: list[float],
     query_text: str,
@@ -788,25 +937,25 @@ async def hybrid_search(
     return_pool: bool = False,
     maturity: str | None = None,
     generation: GenerationEligibility | None = None,
+    project: str | None = None,
+    source_type: str | None = None,
+    package_id: str | None = None,
+    book_id: str | None = None,
+    object_types: list[str] | None = None,
+    page_min: int | None = None,
+    page_max: int | None = None,
 ) -> list[SearchResult]:
-    """Hybrid search: dense cosine + sparse lexical + FTS with RRF ranking.
+    """Hybrid search: dense cosine + indexed sparse lexical + FTS with RRF ranking.
 
-    When query_sparse is provided, uses 3-way RRF (dense + sparse + FTS).
+    When query_sparse is provided, uses 3-way RRF (dense + indexed sparse_postings + FTS).
     Otherwise falls back to 2-way RRF (dense + FTS).
 
-    SRCH-0029 M2 params:
-    - fetch_multiplier: candidate pre-fetch factor (default 3 = byte-identical to prior behaviour).
-      Set to settings.rerank_pool_multiplier when rerank_enabled=True (wider recall pool).
-    - return_pool: when True, the SQL final LIMIT returns fetch_limit rows (full pool for reranker).
-      When False (default), final LIMIT is `limit` (existing behaviour).
+    S2.1: sparse lookup scans only `sparse_postings` entries matching query tokens via
+    `idx_sparse_postings_lookup(namespace_id, token, weight DESC)` instead of an O(N)
+    full scan over `sparse_vectors`.
 
-    ARAS-0057: ``maturity`` sets a pre-ranking floor inside every candidate CTE
-    before its LIMIT. Only one bound ``text[]`` parameter is added for all arms.
-
-    KB-CONS-01-N: ``generation`` (private profile) swaps the relation read by EVERY candidate arm from
-    ``chunks`` to the materialized ``eligible`` relation (authorized namespace + project + captured sealed
-    generation membership), so eligibility is applied before any rank/window/LIMIT and before rerank.
-    ``None`` leaves the SQL text of every ordinary namespace byte-identical.
+    S2.2: `project`, `source_type`, `package_id`, `book_id`, `object_types`, `page_min`,
+    `page_max`, and `maturity` are applied uniformly inside every candidate CTE before LIMIT.
     """
     arm_rel = "chunks" if generation is None else "eligible"
     pool = await get_pool()
@@ -815,25 +964,31 @@ async def hybrid_search(
     # SQL $5 target: full pool for reranker, or final limit otherwise
     sql_final_limit = fetch_limit if return_pool else limit
 
-    # ARAS-0057: maturity clause and parameter (2-way path uses $6).
-    # 3-way path below overrides param_idx because $6 is sparse_json.
-    maturity_clause, maturity_values = _maturity_clause_and_param(maturity, param_idx=6)
-
     if query_sparse:
-        # 3-way RRF: dense + sparse + FTS
-        sparse_json = json.dumps(query_sparse)
-        # Override maturity clause param index — $6 is sparse_json, maturity is $7
-        maturity_clause, maturity_values = _maturity_clause_and_param(maturity, param_idx=7)
-        params = [
+        # 3-way RRF: dense + indexed sparse_postings + FTS
+        sparse_tokens = list(query_sparse.keys())
+        sparse_vals = [float(v) for v in query_sparse.values()]
+        filter_sql, filter_params = _build_hybrid_filter_clauses(
+            start_idx=8,
+            maturity=maturity,
+            project=project,
+            source_type=source_type,
+            package_id=package_id,
+            book_id=book_id,
+            object_types=object_types,
+            page_min=page_min,
+            page_max=page_max,
+        )
+        params: list[Any] = [
             vector,
             namespace_id,
             fetch_limit,
             query_text,
             sql_final_limit,
-            sparse_json,
+            sparse_tokens,
+            sparse_vals,
+            *filter_params,
         ]
-        if maturity_values is not None:
-            params.append(maturity_values)
         gen_cte, gen_params = _generation_cte(generation, len(params) + 1)
         params.extend(gen_params)
         async with acquire_search_connection(pool) as conn:
@@ -846,7 +1001,7 @@ async def hybrid_search(
                     FROM {arm_rel} c
                     WHERE c.namespace_id = $2
                       AND c.embedding_dense IS NOT NULL
-                      {maturity_clause}
+                      {filter_sql}
                     ORDER BY c.embedding_dense <=> $1, c.id ASC
                     LIMIT $3
                 ),
@@ -860,27 +1015,29 @@ async def hybrid_search(
                     WHERE c.namespace_id = $2
                       AND (c.textsearch_ru @@ plainto_tsquery('russian', $4)
                            OR c.textsearch_en @@ plainto_tsquery('english', $4))
-                      {maturity_clause}
+                      {filter_sql}
                     ORDER BY ts_rank_cd(c.textsearch_ru, plainto_tsquery('russian', $4))
                              + ts_rank_cd(c.textsearch_en, plainto_tsquery('english', $4)) DESC,
                                c.id ASC
                     LIMIT $3
+                ),
+                sparse_query AS (
+                    SELECT q.token, q.q_weight
+                    FROM unnest($6::text[], $7::real[]) AS q(token, q_weight)
                 ),
                 sparse_match AS (
                     SELECT scored.id, ROW_NUMBER() OVER (
                         ORDER BY scored.sparse_score DESC, scored.id ASC
                     ) AS rank
                     FROM (
-                        SELECT sv.chunk_id AS id, (
-                            SELECT SUM(
-                                COALESCE((sv.token_weights->>key)::real, 0) * value::real
-                            )
-                            FROM jsonb_each_text($6::jsonb) AS q(key, value)
-                        ) AS sparse_score
-                        FROM sparse_vectors sv
-                        JOIN {arm_rel} c ON c.id = sv.chunk_id
-                        WHERE c.namespace_id = $2
-                          {maturity_clause}
+                        SELECT sp.chunk_id AS id, SUM(sp.weight * sq.q_weight) AS sparse_score
+                        FROM sparse_postings sp
+                        JOIN sparse_query sq ON sq.token = sp.token
+                        JOIN {arm_rel} c ON c.id = sp.chunk_id
+                        WHERE sp.namespace_id = $2
+                          AND c.namespace_id = $2
+                          {filter_sql}
+                        GROUP BY sp.chunk_id
                     ) AS scored
                     ORDER BY scored.sparse_score DESC, scored.id ASC
                     LIMIT $3
@@ -912,15 +1069,25 @@ async def hybrid_search(
             )
     else:
         # 2-way RRF: dense + FTS (backward-compatible)
+        filter_sql, filter_params = _build_hybrid_filter_clauses(
+            start_idx=6,
+            maturity=maturity,
+            project=project,
+            source_type=source_type,
+            package_id=package_id,
+            book_id=book_id,
+            object_types=object_types,
+            page_min=page_min,
+            page_max=page_max,
+        )
         params = [
             vector,
             namespace_id,
             fetch_limit,
             query_text,
             sql_final_limit,
+            *filter_params,
         ]
-        if maturity_values is not None:
-            params.append(maturity_values)
         gen_cte, gen_params = _generation_cte(generation, len(params) + 1)
         params.extend(gen_params)
         async with acquire_search_connection(pool) as conn:
@@ -933,7 +1100,7 @@ async def hybrid_search(
                     FROM {arm_rel} c
                     WHERE c.namespace_id = $2
                       AND c.embedding_dense IS NOT NULL
-                      {maturity_clause}
+                      {filter_sql}
                     ORDER BY c.embedding_dense <=> $1, c.id ASC
                     LIMIT $3
                 ),
@@ -947,7 +1114,7 @@ async def hybrid_search(
                     WHERE c.namespace_id = $2
                       AND (c.textsearch_ru @@ plainto_tsquery('russian', $4)
                            OR c.textsearch_en @@ plainto_tsquery('english', $4))
-                      {maturity_clause}
+                      {filter_sql}
                     ORDER BY ts_rank_cd(c.textsearch_ru, plainto_tsquery('russian', $4))
                              + ts_rank_cd(c.textsearch_en, plainto_tsquery('english', $4)) DESC,
                                c.id ASC
@@ -2893,3 +3060,594 @@ async def populate_exact_evidence_atomic(namespace: str, document: dict[str, Any
         if row is None or any(row[key] != document[key] for key in ("doc_id", "content_hash", "raw_content")):
             raise ValueError("conflicting exact evidence source retained")
     return status == "INSERT 0 1"
+
+
+# ── S2.3 / S2.4 / S2.6: Graph traversal, chunk anchoring, metrics ────
+
+
+async def resolve_source_chunk_anchors(
+    namespace_id: int,
+    source_path: str,
+    object_ids: list[str] | None = None,
+    page_numbers: list[int] | None = None,
+) -> tuple[dict[str, str], dict[int, str]]:
+    """Resolve object_id -> chunk_id and page_number -> chunk_id within a namespace."""
+    obj_map: dict[str, str] = {}
+    page_map: dict[int, str] = {}
+    if not object_ids and not page_numbers:
+        return obj_map, page_map
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        if object_ids:
+            rows = await conn.fetch(
+                """
+                SELECT metadata->>'object_id' AS object_id, id::text AS chunk_id
+                FROM chunks
+                WHERE namespace_id = $1 AND metadata->>'object_id' = ANY($2::text[])
+                ORDER BY chunk_index ASC
+                """,
+                namespace_id,
+                list(set(object_ids)),
+            )
+            for row in rows:
+                obj_map.setdefault(row["object_id"], row["chunk_id"])
+        if page_numbers:
+            rows = await conn.fetch(
+                """
+                SELECT id::text AS chunk_id,
+                       (metadata->>'page_start')::int AS page_start,
+                       COALESCE((metadata->>'page_end')::int, (metadata->>'page_start')::int) AS page_end
+                FROM chunks
+                WHERE namespace_id = $1
+                  AND source_path = $2
+                  AND metadata ? 'page_start'
+                ORDER BY chunk_index ASC
+                """,
+                namespace_id,
+                source_path,
+            )
+            for p in set(page_numbers):
+                for row in rows:
+                    ps = row["page_start"]
+                    pe = row["page_end"]
+                    if ps is not None and pe is not None and ps <= p <= pe:
+                        page_map[p] = row["chunk_id"]
+                        break
+    return obj_map, page_map
+
+
+async def resolve_book_object_chunks(
+    namespace_id: int,
+    package_id: str,
+    object_ids: list[str],
+) -> dict[str, tuple[str, str]]:
+    """Resolve (package_id, object_id) -> (chunk_id, object_type) within a namespace."""
+    if not object_ids:
+        return {}
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT metadata->>'object_id' AS object_id,
+                   id::text AS chunk_id,
+                   COALESCE(metadata->>'object_type', 'book_object') AS object_type
+            FROM chunks
+            WHERE namespace_id = $1
+              AND metadata->>'package_id' = $2
+              AND metadata->>'object_id' = ANY($3::text[])
+            ORDER BY chunk_index ASC
+            """,
+            namespace_id,
+            package_id,
+            list(set(object_ids)),
+        )
+    out: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        out.setdefault(row["object_id"], (row["chunk_id"], row["object_type"]))
+    return out
+
+
+async def upsert_book_relations(
+    namespace_id: int,
+    package_id: str,
+    book_id: str,
+    relations: list[dict[str, Any]],
+) -> int:
+    """Upsert resolved book-package/2 relations into graph_edges, entities, and entity_edges.
+
+    Each item in `relations` must carry exact resolved `source_chunk_id` and `target_chunk_id`
+    (never chunk_ids[0]), `source_object_id`, `target_object_id`, `source_object_type`,
+    `target_object_type`, `relation`, `weight`, optional `page`, `evidence`, `properties`.
+    """
+    if not relations:
+        return 0
+    pool = await get_pool()
+    indexed = 0
+    created_by = f"book-package:{package_id}"
+    async with pool.acquire() as conn, conn.transaction():
+        for rel in relations:
+            props = dict(rel.get("properties") or {})
+            props["package_id"] = package_id
+            props["book_id"] = book_id
+            if rel.get("page") is not None:
+                props["page"] = rel["page"]
+            if rel.get("evidence") is not None:
+                props["evidence"] = rel["evidence"]
+            props_json = json.dumps(props)
+            weight = float(rel.get("weight", 1.0))
+
+            # 1. Chunk-level graph_edges
+            await conn.execute(
+                """
+                INSERT INTO graph_edges (
+                    source_chunk_id, target_chunk_id, edge_type, weight, properties, created_by
+                ) VALUES ($1::uuid, $2::uuid, $3, $4, $5::jsonb, $6)
+                ON CONFLICT (source_chunk_id, target_chunk_id, edge_type)
+                DO UPDATE SET
+                    weight = EXCLUDED.weight,
+                    properties = COALESCE(graph_edges.properties, '{}'::jsonb) || EXCLUDED.properties
+                """,
+                rel["source_chunk_id"],
+                rel["target_chunk_id"],
+                rel["relation"],
+                weight,
+                props_json,
+                created_by,
+            )
+
+            # 2. Entity nodes anchored to exact chunk_id
+            src_entity_name = f"{package_id}:{rel['source_object_id']}"
+            tgt_entity_name = f"{package_id}:{rel['target_object_id']}"
+            src_entity_id = await conn.fetchval(
+                """
+                INSERT INTO entities (namespace_id, name, entity_type, properties, source_chunk_id)
+                VALUES ($1, $2, $3, $4::jsonb, $5::uuid)
+                ON CONFLICT (namespace_id, name, entity_type)
+                DO UPDATE SET
+                    source_chunk_id = EXCLUDED.source_chunk_id,
+                    properties = COALESCE(entities.properties, '{}'::jsonb) || EXCLUDED.properties,
+                    updated_at = NOW()
+                RETURNING id::text
+                """,
+                namespace_id,
+                src_entity_name,
+                rel["source_object_type"],
+                json.dumps(
+                    {
+                        "package_id": package_id,
+                        "book_id": book_id,
+                        "object_id": rel["source_object_id"],
+                    }
+                ),
+                rel["source_chunk_id"],
+            )
+            tgt_entity_id = await conn.fetchval(
+                """
+                INSERT INTO entities (namespace_id, name, entity_type, properties, source_chunk_id)
+                VALUES ($1, $2, $3, $4::jsonb, $5::uuid)
+                ON CONFLICT (namespace_id, name, entity_type)
+                DO UPDATE SET
+                    source_chunk_id = EXCLUDED.source_chunk_id,
+                    properties = COALESCE(entities.properties, '{}'::jsonb) || EXCLUDED.properties,
+                    updated_at = NOW()
+                RETURNING id::text
+                """,
+                namespace_id,
+                tgt_entity_name,
+                rel["target_object_type"],
+                json.dumps(
+                    {
+                        "package_id": package_id,
+                        "book_id": book_id,
+                        "object_id": rel["target_object_id"],
+                    }
+                ),
+                rel["target_chunk_id"],
+            )
+
+            # 3. Entity-level edge anchored to exact source_chunk_id
+            await conn.execute(
+                """
+                INSERT INTO entity_edges (
+                    source_entity_id, target_entity_id, relation, weight, properties, source_chunk_id
+                ) VALUES ($1::uuid, $2::uuid, $3, $4, $5::jsonb, $6::uuid)
+                ON CONFLICT (source_entity_id, target_entity_id, relation)
+                DO UPDATE SET
+                    weight = EXCLUDED.weight,
+                    properties = COALESCE(entity_edges.properties, '{}'::jsonb) || EXCLUDED.properties,
+                    source_chunk_id = EXCLUDED.source_chunk_id
+                """,
+                src_entity_id,
+                tgt_entity_id,
+                rel["relation"],
+                weight,
+                props_json,
+                rel["source_chunk_id"],
+            )
+            indexed += 1
+    return indexed
+
+
+async def traverse_graph(
+    namespace_id: int,
+    seed_chunk_ids: list[str] | None = None,
+    seed_entity_names: list[str] | None = None,
+    seed_object_ids: list[str] | None = None,
+    max_hops: int = 1,
+    edge_types: list[str] | None = None,
+    limit: int = 50,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Bounded 1-2 hop traversal across graph_edges and entity_edges within one namespace.
+
+    Returns (neighbor_chunks, entity_nodes, edges) with deterministic ordering.
+    Strictly enforces namespace_id ACL on every chunk and entity touched.
+    """
+    max_hops = max(1, min(int(max_hops), 2))
+    limit = max(1, min(int(limit), 200))
+    pool = await get_pool()
+
+    chunk_seeds: set[str] = set(seed_chunk_ids or [])
+    entity_names: set[str] = set(seed_entity_names or [])
+    object_ids: list[str] = list(seed_object_ids or [])
+
+    neighbor_chunks_by_id: dict[str, dict[str, Any]] = {}
+    entities_by_id: dict[str, dict[str, Any]] = {}
+    edges_out: list[dict[str, Any]] = []
+    seen_edge_keys: set[tuple[str, str, str, str]] = set()
+
+    async with acquire_search_connection(pool) as conn:
+        # 0. Resolve seed_object_ids -> chunk_ids in this namespace
+        if object_ids:
+            obj_rows = await conn.fetch(
+                """
+                SELECT id::text AS chunk_id
+                FROM chunks
+                WHERE namespace_id = $1 AND metadata->>'object_id' = ANY($2::text[])
+                """,
+                namespace_id,
+                object_ids,
+            )
+            for r in obj_rows:
+                chunk_seeds.add(r["chunk_id"])
+
+        # Validate that seed_chunk_ids belong to this namespace (ACL enforcement)
+        if chunk_seeds:
+            valid_rows = await conn.fetch(
+                """
+                SELECT id::text AS chunk_id
+                FROM chunks
+                WHERE namespace_id = $1 AND id = ANY($2::uuid[])
+                """,
+                namespace_id,
+                sorted(chunk_seeds),
+            )
+            chunk_seeds = {r["chunk_id"] for r in valid_rows}
+
+        # 1. Chunk-level BFS over graph_edges (1..max_hops)
+        frontier_chunks = set(chunk_seeds)
+        visited_chunks = set(chunk_seeds)
+        for hop in range(1, max_hops + 1):
+            if not frontier_chunks:
+                break
+            edge_filter = "AND ge.edge_type = ANY($3::text[])" if edge_types else ""
+            g_params: list[Any] = [namespace_id, sorted(frontier_chunks)]
+            if edge_types:
+                g_params.append(list(edge_types))
+            g_params.append(limit * 4)
+            lim_idx = len(g_params)
+            rows = await conn.fetch(
+                f"""
+                SELECT
+                    ge.source_chunk_id::text AS source_id,
+                    ge.target_chunk_id::text AS target_id,
+                    ge.edge_type,
+                    ge.weight::float AS weight,
+                    ge.properties,
+                    nbr.id::text AS neighbor_chunk_id,
+                    nbr.source_path,
+                    nbr.source_type,
+                    nbr.chunk_index,
+                    nbr.metadata
+                FROM graph_edges ge
+                JOIN chunks src ON src.id = ge.source_chunk_id AND src.namespace_id = $1
+                JOIN chunks tgt ON tgt.id = ge.target_chunk_id AND tgt.namespace_id = $1
+                JOIN chunks nbr ON nbr.id = CASE
+                    WHEN ge.source_chunk_id = ANY($2::uuid[]) THEN ge.target_chunk_id
+                    ELSE ge.source_chunk_id
+                END
+                WHERE (ge.source_chunk_id = ANY($2::uuid[]) OR ge.target_chunk_id = ANY($2::uuid[]))
+                  {edge_filter}
+                ORDER BY ge.weight DESC, nbr.id ASC
+                LIMIT ${lim_idx}
+                """,
+                *g_params,
+            )
+            next_frontier: set[str] = set()
+            for row in rows:
+                raw_props = row["properties"]
+                props = json.loads(raw_props) if isinstance(raw_props, str) else dict(raw_props or {})
+                ekey = ("chunk", row["source_id"], row["target_id"], row["edge_type"])
+                if ekey not in seen_edge_keys:
+                    seen_edge_keys.add(ekey)
+                    edges_out.append(
+                        {
+                            "source_id": row["source_id"],
+                            "target_id": row["target_id"],
+                            "edge_type": row["edge_type"],
+                            "weight": float(row["weight"]),
+                            "hop_distance": hop,
+                            "kind": "chunk",
+                            "evidence": props.get("evidence"),
+                        }
+                    )
+                nbr_id = row["neighbor_chunk_id"]
+                if nbr_id in visited_chunks:
+                    continue
+                visited_chunks.add(nbr_id)
+                next_frontier.add(nbr_id)
+                meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
+                neighbor_chunks_by_id[nbr_id] = {
+                    "chunk_id": nbr_id,
+                    "source_path": row["source_path"],
+                    "source_type": row["source_type"],
+                    "chunk_index": row["chunk_index"],
+                    "hop_distance": hop,
+                    "score": float(row["weight"]) / hop,
+                    "object_id": meta.get("object_id"),
+                    "page_start": meta.get("page_start"),
+                    "page_end": meta.get("page_end"),
+                    "package_id": meta.get("package_id"),
+                }
+            frontier_chunks = next_frontier
+
+        # 2. Seed entities from seed_entity_names AND seed_chunk_ids
+        seed_entity_ids: set[str] = set()
+        if entity_names or chunk_seeds:
+            conds: list[str] = []
+            e_params: list[Any] = [namespace_id]
+            if entity_names:
+                e_params.append(sorted(entity_names))
+                conds.append(f"name = ANY(${len(e_params)}::text[])")
+            if chunk_seeds:
+                e_params.append(sorted(chunk_seeds))
+                conds.append(f"source_chunk_id = ANY(${len(e_params)}::uuid[])")
+            ent_rows = await conn.fetch(
+                f"""
+                SELECT id::text AS entity_id, name, entity_type,
+                       source_chunk_id::text AS source_chunk_id, properties
+                FROM entities
+                WHERE namespace_id = $1 AND ({" OR ".join(conds)})
+                ORDER BY name ASC, id ASC
+                """,
+                *e_params,
+            )
+            for r in ent_rows:
+                eid = r["entity_id"]
+                seed_entity_ids.add(eid)
+                props = json.loads(r["properties"]) if isinstance(r["properties"], str) else dict(r["properties"] or {})
+                entities_by_id[eid] = {
+                    "entity_id": eid,
+                    "name": r["name"],
+                    "entity_type": r["entity_type"],
+                    "source_chunk_id": r["source_chunk_id"],
+                    "hop_distance": 0,
+                    "properties": props,
+                }
+
+        # 3. Entity-level BFS over entity_edges (1..max_hops)
+        frontier_entities = set(seed_entity_ids)
+        visited_entities = set(seed_entity_ids)
+        entity_neighbor_chunk_hops: dict[str, tuple[int, float]] = {}
+        for hop in range(1, max_hops + 1):
+            if not frontier_entities:
+                break
+            rel_filter = "AND ee.relation = ANY($3::text[])" if edge_types else ""
+            ee_params: list[Any] = [namespace_id, sorted(frontier_entities)]
+            if edge_types:
+                ee_params.append(list(edge_types))
+            ee_params.append(limit * 4)
+            lim_idx = len(ee_params)
+            rows = await conn.fetch(
+                f"""
+                SELECT
+                    ee.source_entity_id::text AS source_id,
+                    ee.target_entity_id::text AS target_id,
+                    ee.relation,
+                    ee.weight::float AS weight,
+                    ee.properties,
+                    ee.source_chunk_id::text AS edge_chunk_id,
+                    nbr.id::text AS nbr_entity_id,
+                    nbr.name AS nbr_name,
+                    nbr.entity_type AS nbr_type,
+                    nbr.source_chunk_id::text AS nbr_chunk_id,
+                    nbr.properties AS nbr_properties
+                FROM entity_edges ee
+                JOIN entities src ON src.id = ee.source_entity_id AND src.namespace_id = $1
+                JOIN entities tgt ON tgt.id = ee.target_entity_id AND tgt.namespace_id = $1
+                JOIN entities nbr ON nbr.id = CASE
+                    WHEN ee.source_entity_id = ANY($2::uuid[]) THEN ee.target_entity_id
+                    ELSE ee.source_entity_id
+                END
+                WHERE (ee.source_entity_id = ANY($2::uuid[]) OR ee.target_entity_id = ANY($2::uuid[]))
+                  {rel_filter}
+                ORDER BY ee.weight DESC, nbr.id ASC
+                LIMIT ${lim_idx}
+                """,
+                *ee_params,
+            )
+            next_e_frontier: set[str] = set()
+            for row in rows:
+                raw_props = row["properties"]
+                props = json.loads(raw_props) if isinstance(raw_props, str) else dict(raw_props or {})
+                ekey = ("entity", row["source_id"], row["target_id"], row["relation"])
+                if ekey not in seen_edge_keys:
+                    seen_edge_keys.add(ekey)
+                    edges_out.append(
+                        {
+                            "source_id": row["source_id"],
+                            "target_id": row["target_id"],
+                            "edge_type": row["relation"],
+                            "weight": float(row["weight"]),
+                            "hop_distance": hop,
+                            "kind": "entity",
+                            "evidence": props.get("evidence"),
+                        }
+                    )
+                nbr_eid = row["nbr_entity_id"]
+                if nbr_eid not in visited_entities:
+                    visited_entities.add(nbr_eid)
+                    next_e_frontier.add(nbr_eid)
+                    nbr_props = (
+                        json.loads(row["nbr_properties"])
+                        if isinstance(row["nbr_properties"], str)
+                        else dict(row["nbr_properties"] or {})
+                    )
+                    entities_by_id[nbr_eid] = {
+                        "entity_id": nbr_eid,
+                        "name": row["nbr_name"],
+                        "entity_type": row["nbr_type"],
+                        "source_chunk_id": row["nbr_chunk_id"],
+                        "hop_distance": hop,
+                        "properties": nbr_props,
+                    }
+                for cand_cid in (row["nbr_chunk_id"], row["edge_chunk_id"]):
+                    if cand_cid and cand_cid not in visited_chunks and cand_cid not in neighbor_chunks_by_id:
+                        prev = entity_neighbor_chunk_hops.get(cand_cid)
+                        score_val = float(row["weight"]) / hop
+                        if prev is None or (hop, -score_val) < (prev[0], -prev[1]):
+                            entity_neighbor_chunk_hops[cand_cid] = (hop, score_val)
+            frontier_entities = next_e_frontier
+
+        # Hydrate any neighbor chunks discovered via entity_edges (strictly scoped to namespace_id)
+        if entity_neighbor_chunk_hops:
+            c_rows = await conn.fetch(
+                """
+                SELECT id::text AS chunk_id, source_path, source_type, chunk_index, metadata
+                FROM chunks
+                WHERE namespace_id = $1 AND id = ANY($2::uuid[])
+                """,
+                namespace_id,
+                sorted(entity_neighbor_chunk_hops.keys()),
+            )
+            for row in c_rows:
+                cid = row["chunk_id"]
+                hop, score_val = entity_neighbor_chunk_hops[cid]
+                meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
+                neighbor_chunks_by_id[cid] = {
+                    "chunk_id": cid,
+                    "source_path": row["source_path"],
+                    "source_type": row["source_type"],
+                    "chunk_index": row["chunk_index"],
+                    "hop_distance": hop,
+                    "score": score_val,
+                    "object_id": meta.get("object_id"),
+                    "page_start": meta.get("page_start"),
+                    "page_end": meta.get("page_end"),
+                    "package_id": meta.get("package_id"),
+                }
+
+    sorted_chunks = sorted(
+        neighbor_chunks_by_id.values(),
+        key=lambda c: (c["hop_distance"], -c["score"], c["chunk_id"]),
+    )[:limit]
+    sorted_entities = sorted(
+        entities_by_id.values(),
+        key=lambda e: (e["hop_distance"], e["name"], e["entity_id"]),
+    )[:limit]
+    sorted_edges = sorted(
+        edges_out,
+        key=lambda e: (e["hop_distance"], -e["weight"], e["source_id"], e["target_id"], e["edge_type"]),
+    )[:limit]
+    return sorted_chunks, sorted_entities, sorted_edges
+
+
+async def fetch_chunks_by_ids(
+    namespace_id: int,
+    chunk_ids: list[str],
+    *,
+    maturity: str | None = None,
+    project: str | None = None,
+    source_type: str | None = None,
+    package_id: str | None = None,
+    book_id: str | None = None,
+    object_types: list[str] | None = None,
+    page_min: int | None = None,
+    page_max: int | None = None,
+) -> list[SearchResult]:
+    """Hydrate chunk rows by ID within one namespace, applying the same search filters."""
+    if not chunk_ids:
+        return []
+    # $1 = chunk_ids, $2 = namespace_id (matches _build_hybrid_filter_clauses's $2 namespace_id!)
+    filter_sql, filter_params = _build_hybrid_filter_clauses(
+        start_idx=3,
+        maturity=maturity,
+        project=project,
+        source_type=source_type,
+        package_id=package_id,
+        book_id=book_id,
+        object_types=object_types,
+        page_min=page_min,
+        page_max=page_max,
+    )
+    pool = await get_pool()
+    async with acquire_search_connection(pool) as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT
+                c.id AS chunk_id,
+                c.content, c.source_path, c.source_type, c.chunk_index,
+                c.metadata, n.name AS namespace_name,
+                p.name AS project_name
+            FROM chunks c
+            JOIN namespaces n ON n.id = c.namespace_id
+            LEFT JOIN projects p ON p.id = c.project_id
+            WHERE c.id = ANY($1::uuid[])
+              AND c.namespace_id = $2
+              {filter_sql}
+            """,
+            chunk_ids,
+            namespace_id,
+            *filter_params,
+        )
+    results: list[SearchResult] = []
+    for row in rows:
+        meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
+        source_id, content_hash = doc_fields_from_metadata(meta)
+        results.append(
+            SearchResult(
+                chunk_id=str(row["chunk_id"]),
+                content=row["content"],
+                source_path=row["source_path"],
+                source_type=row["source_type"],
+                chunk_index=row["chunk_index"],
+                score=0.0,
+                namespace=row["namespace_name"],
+                project=row["project_name"],
+                metadata=meta,
+                heading_hierarchy=meta.get("heading_hierarchy", []),
+                source_id=source_id,
+                content_hash=content_hash,
+            )
+        )
+    return results
+
+
+async def get_metrics_counts() -> tuple[dict[str, int], int, int]:
+    """Return (namespace_chunks, graph_edges_total, entity_edges_total) for Prometheus /metrics."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        ns_rows = await conn.fetch(
+            """
+            SELECT n.name, COUNT(c.id)::int AS chunk_count
+            FROM namespaces n
+            LEFT JOIN chunks c ON c.namespace_id = n.id
+            GROUP BY n.name
+            """
+        )
+        graph_edges_total = await conn.fetchval("SELECT COUNT(*)::int FROM graph_edges") or 0
+        entity_edges_total = await conn.fetchval("SELECT COUNT(*)::int FROM entity_edges") or 0
+    return (
+        {r["name"]: int(r["chunk_count"]) for r in ns_rows},
+        int(graph_edges_total),
+        int(entity_edges_total),
+    )

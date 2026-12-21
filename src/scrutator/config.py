@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     # flips. When ON, a non-skills fetch with a present evidence_documents row returns exact bytes
     # (content_exact=True); an absent row gracefully degrades to reassembly (content_exact=False),
     # NOT the skills fail-closed 409 — evidence row-absence is an expected pre-backfill state.
+    # S2.5 (arcanada-books-kb evaluation): keep off by default for `arcanada-books-kb`; page-level
+    # exactness is anchored via `<a id="pNNNN"></a>` in `document.md` slices and `section.doc_content_hash`.
+    # Operators requiring exact whole-slice byte verification via `POST /v1/fetch` can include
+    # `arcanada-books-kb` in `SCRUTATOR_EVIDENCE_EXACT_NAMESPACES`.
     evidence_exact_bytes: bool = False
     # None preserves legacy global-on compatibility; [] selects no evidence namespaces.
     # A target deployment must explicitly pin ["kc2-store"], independently of authorization.
