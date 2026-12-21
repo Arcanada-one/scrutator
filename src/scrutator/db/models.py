@@ -177,6 +177,9 @@ class SearchRequest(BaseModel):
     graph_hops: int = Field(default=0, ge=0, le=2)
     graph_edge_types: list[str] | None = None
     graph_weight: float = Field(default=1.0, ge=0.0)
+    # KC2 PIP-R013 & Rights Gate: additive retrieval controls (schema_version=1 compatible).
+    include_damaged: bool = False
+    exclude_restricted_verbatim: bool = False
 
     @field_validator("query")
     @classmethod
@@ -254,6 +257,17 @@ class Citation(BaseModel):
     package_id: str | None = None
     object_id: str | None = None
     graph_hop: int | None = None
+    # KC2 §4 provenance, admission honesty, rights gate, DAMAGED honesty (PIP-R013), overlap-dedup.
+    quality_status: str | None = None
+    damage_place_count: int | None = None
+    kc2_admission: str | None = None
+    rights_license_class: str | None = None
+    content_sha256: str | None = None
+    repository: str | None = None
+    source_commit: str | None = None
+    generation_id: str | None = None
+    origin: str | None = None
+    dedup_key: str | None = None
 
 
 class SearchResult(BaseModel):
@@ -289,6 +303,46 @@ def doc_fields_from_metadata(metadata: dict[str, Any] | None) -> tuple[str, str]
     /v1/search hit's ``content_hash`` equals the whole-doc hash returned by /v1/fetch."""
     section = (metadata or {}).get("section") or {}
     return section.get("doc_id", ""), section.get("doc_content_hash", "")
+
+
+def build_citation(
+    result: SearchResult,
+    score_kind: Literal["rrf", "colbert_rerank"],
+    *,
+    relevance_score: float | None = None,
+    graph_hop: int | None = None,
+) -> Citation:
+    """Project a typed Citation from a SearchResult and its stored metadata (no extra DB round-trip)."""
+    meta = result.metadata or {}
+    package_id = meta.get("package_id")
+    page_start = meta.get("page_start")
+    page_end = meta.get("page_end")
+    dedup_key = f"{package_id}:{page_start}:{page_end}" if package_id else None
+    content_sha256 = meta.get("content_sha256") or meta.get("manifest_sha256")
+    return Citation(
+        chunk_id=result.chunk_id,
+        source_path=result.source_path,
+        source_type=result.source_type,
+        chunk_index=result.chunk_index,
+        heading_hierarchy=result.heading_hierarchy,
+        relevance_score=result.score if relevance_score is None else relevance_score,
+        score_kind=score_kind,
+        page_start=page_start,
+        page_end=page_end,
+        package_id=package_id,
+        object_id=meta.get("object_id"),
+        graph_hop=graph_hop,
+        quality_status=meta.get("quality_status"),
+        damage_place_count=meta.get("damage_place_count"),
+        kc2_admission=meta.get("kc2_admission"),
+        rights_license_class=meta.get("rights_license_class"),
+        content_sha256=content_sha256,
+        repository=meta.get("repository"),
+        source_commit=meta.get("source_commit"),
+        generation_id=meta.get("generation_id"),
+        origin=meta.get("origin"),
+        dedup_key=dedup_key,
+    )
 
 
 class GroupedSearchResult(BaseModel):
@@ -612,6 +666,25 @@ class BookPackageManifest(BaseModel):
     title: str
     language: str = "en"
     content_sha256: str
+    # KC2 §4 Provenance & Generation (additive, optional)
+    repository: str | None = None
+    source_commit: str | None = None
+    relative_path: str | None = None
+    revision_id: str | None = None
+    byte_digest: str | None = None
+    semantic_content_digest: str | None = None
+    generation_id: str | None = None
+    # KC2 §1 Admission & Quality (additive, optional)
+    kc2_admission: str = "not_measured"
+    semantics_status: str | None = None
+    extraction_status: str | None = None
+    quality_status: Literal["OK", "DAMAGED"] | None = None
+    damage_place_count: int = Field(default=0, ge=0)
+    package_status: str | None = None
+    # Rights Gate (additive, optional)
+    rights_license_class: str = "unknown"
+    publishable_layers: list[str] | None = None
+    integrity_status: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -628,6 +701,27 @@ class BookPackageManifest(BaseModel):
         edition = normalized.get("edition")
         if isinstance(edition, dict) and not normalized.get("language") and edition.get("language"):
             normalized["language"] = edition["language"]
+        provenance = normalized.get("provenance")
+        if isinstance(provenance, dict):
+            for key in (
+                "repository",
+                "source_commit",
+                "relative_path",
+                "revision_id",
+                "byte_digest",
+                "semantic_content_digest",
+                "generation_id",
+            ):
+                if normalized.get(key) is None and provenance.get(key) is not None:
+                    normalized[key] = provenance[key]
+        rights = normalized.get("rights")
+        if isinstance(rights, dict):
+            if "rights_license_class" not in normalized:
+                lic = rights.get("rights_license_class") or rights.get("license_class")
+                if lic is not None:
+                    normalized["rights_license_class"] = lic
+            if normalized.get("publishable_layers") is None and rights.get("publishable_layers") is not None:
+                normalized["publishable_layers"] = rights["publishable_layers"]
         return normalized
 
     @field_validator("book_id", "title", "content_sha256")
@@ -662,6 +756,13 @@ class BookPackageObject(BaseModel):
     page_end: int | None = Field(default=None, ge=0)
     content: str
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # KCBookObject/v2 semantic contract fields (preserved into chunks.metadata, never stripped)
+    origin: str | None = None
+    presented_as_author: bool | str | None = None
+    status: str | None = None
+    qualifiers: dict[str, Any] | list[Any] | None = None
+    conditions: dict[str, Any] | list[Any] | None = None
+    facets: dict[str, Any] | list[Any] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -697,6 +798,13 @@ class BookPackageRelation(BaseModel):
     page: int | None = Field(default=None, ge=0)
     evidence: str | None = None
     properties: dict[str, Any] = Field(default_factory=dict)
+    # KCBookRelation/v2 semantic contract fields (preserved into graph_edges/entity_edges properties)
+    origin: str | None = None
+    presented_as_author: bool | str | None = None
+    status: str | None = None
+    qualifiers: dict[str, Any] | list[Any] | None = None
+    conditions: dict[str, Any] | list[Any] | None = None
+    facets: dict[str, Any] | list[Any] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -739,6 +847,8 @@ class BookPackageIngestRequest(BaseModel):
     objects: list[BookPackageObject] = Field(default_factory=list)
     relations: list[BookPackageRelation] = Field(default_factory=list)
     project: str | None = None
+    objects_only: bool = False
+    include_inactive: bool = False
 
     @field_validator("namespace", "package_id")
     @classmethod
@@ -753,7 +863,8 @@ class BookPackageIngestRequest(BaseModel):
             raise ValueError("batch_index must be < batch_total")
         if not (self.document_slices or self.objects or self.relations):
             raise ValueError("at least one of document_slices, objects, or relations is required")
-        total_bytes = sum(len(s.content.encode("utf-8")) for s in self.document_slices) + sum(
+        slices_for_bytes = [] if self.objects_only else self.document_slices
+        total_bytes = sum(len(s.content.encode("utf-8")) for s in slices_for_bytes) + sum(
             len(o.content.encode("utf-8")) for o in self.objects
         )
         if total_bytes > BOOK_PACKAGE_MAX_CONTENT_BYTES:

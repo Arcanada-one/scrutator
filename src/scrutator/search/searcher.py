@@ -16,6 +16,7 @@ from scrutator.db.models import (
     SearchResponse,
     SearchResult,
     SearchTelemetry,
+    build_citation,
 )
 from scrutator.db.repository import fetch_chunks_by_ids, hybrid_search, traverse_graph
 from scrutator.metrics import metrics
@@ -38,21 +39,7 @@ def _apply_ingest_safety(results: list[SearchResult]) -> None:
 
 def _build_citation(r: SearchResult, score_kind: str, *, graph_hop: int | None = None) -> Citation:
     """Build a Citation from a SearchResult's own fields (no extra DB round-trip)."""
-    meta = r.metadata or {}
-    return Citation(
-        chunk_id=r.chunk_id,
-        source_path=r.source_path,
-        source_type=r.source_type,
-        chunk_index=r.chunk_index,
-        heading_hierarchy=r.heading_hierarchy,
-        relevance_score=r.score,
-        score_kind=score_kind,  # type: ignore[arg-type]
-        page_start=meta.get("page_start"),
-        page_end=meta.get("page_end"),
-        package_id=meta.get("package_id"),
-        object_id=meta.get("object_id"),
-        graph_hop=graph_hop,
-    )
+    return build_citation(r, score_kind, graph_hop=graph_hop)  # type: ignore[arg-type]
 
 
 def _group_key(r: SearchResult, group_by: Literal["document", "section"]) -> str:
@@ -114,6 +101,8 @@ async def search(
     graph_hops: int = 0,
     graph_edge_types: list[str] | None = None,
     graph_weight: float = 1.0,
+    include_damaged: bool = False,
+    exclude_restricted_verbatim: bool = False,
 ) -> SearchResponse:
     """Execute hybrid search: embed query → dense+sparse+FTS → optional graph RRF → optional ColBERT rerank.
 
@@ -174,8 +163,12 @@ async def search(
         hybrid_kwargs["page_min"] = page_min
     if page_max is not None:
         hybrid_kwargs["page_max"] = page_max
+    if include_damaged:
+        hybrid_kwargs["include_damaged"] = True
 
     results = await hybrid_search(**hybrid_kwargs)
+    if not include_damaged:
+        results = [r for r in results if (r.metadata or {}).get("quality_status") != "DAMAGED"]
     sql_ms = (time.monotonic() - sql_start) * 1000.0
     if query_sparse:
         dense_ms = sql_ms / 3.0
@@ -208,19 +201,24 @@ async def search(
         by_id: dict[str, SearchResult] = {r.chunk_id: r for r in results}
         missing_ids = [n["chunk_id"] for n in neighbor_chunks if n["chunk_id"] not in by_id]
         if missing_ids:
-            hydrated = await fetch_chunks_by_ids(
-                namespace_id=namespace_id,
-                chunk_ids=missing_ids,
-                maturity=maturity,
-                project=project,
-                source_type=source_type,
-                package_id=package_id,
-                book_id=book_id,
-                object_types=object_types,
-                page_min=page_min,
-                page_max=page_max,
-            )
+            fetch_kwargs: dict = {
+                "namespace_id": namespace_id,
+                "chunk_ids": missing_ids,
+                "maturity": maturity,
+                "project": project,
+                "source_type": source_type,
+                "package_id": package_id,
+                "book_id": book_id,
+                "object_types": object_types,
+                "page_min": page_min,
+                "page_max": page_max,
+            }
+            if include_damaged:
+                fetch_kwargs["include_damaged"] = True
+            hydrated = await fetch_chunks_by_ids(**fetch_kwargs)
             for h in hydrated:
+                if not include_damaged and (h.metadata or {}).get("quality_status") == "DAMAGED":
+                    continue
                 by_id[h.chunk_id] = h
 
         for rank_idx, nbr in enumerate(neighbor_chunks, start=1):
@@ -262,6 +260,11 @@ async def search(
     # Apply filters
     if min_score > 0:
         results = [r for r in results if r.score >= min_score]
+
+    if exclude_restricted_verbatim:
+        for r in results:
+            if (r.metadata or {}).get("rights_license_class") == "third_party_restricted":
+                r.content = ""
 
     returned_tokens = sum(token_count(r.content) for r in results) if include_content else 0
     if not include_content:

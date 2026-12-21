@@ -558,6 +558,10 @@ async def search_endpoint(
             search_kwargs["graph_edge_types"] = request.graph_edge_types
         if request.graph_weight != 1.0:
             search_kwargs["graph_weight"] = request.graph_weight
+        if request.include_damaged:
+            search_kwargs["include_damaged"] = True
+        if request.exclude_restricted_verbatim:
+            search_kwargs["exclude_restricted_verbatim"] = True
         return await search(**search_kwargs)
     except Exception as e:
         metrics.inc_search_request("unknown", "error")

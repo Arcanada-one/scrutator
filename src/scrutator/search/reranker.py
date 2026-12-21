@@ -19,7 +19,7 @@ import logging
 import numpy as np
 
 from scrutator.config import settings
-from scrutator.db.models import Citation, SearchResult
+from scrutator.db.models import SearchResult, build_citation
 from scrutator.search.embedder import EmbeddingError, embed_colbert
 
 logger = logging.getLogger(__name__)
@@ -90,21 +90,12 @@ async def rerank(query: str, candidates: list[SearchResult], top_k: int) -> list
             doc_token_vecs = np.array(token_vecs_list, dtype=np.float32)  # (n_d, dim)
             score = _maxsim(query_token_vecs, doc_token_vecs)
 
-            meta = candidate.metadata or {}
             prior_hop = candidate.citation.graph_hop if candidate.citation is not None else None
             # Build or update Citation
-            citation = Citation(
-                chunk_id=candidate.chunk_id,
-                source_path=candidate.source_path,
-                source_type=candidate.source_type,
-                chunk_index=candidate.chunk_index,
-                heading_hierarchy=candidate.heading_hierarchy,
+            citation = build_citation(
+                candidate,
+                "colbert_rerank",
                 relevance_score=score,
-                score_kind="colbert_rerank",
-                page_start=meta.get("page_start"),
-                page_end=meta.get("page_end"),
-                package_id=meta.get("package_id"),
-                object_id=meta.get("object_id"),
                 graph_hop=prior_hop,
             )
             # Mutate a copy to avoid aliasing
@@ -138,20 +129,7 @@ def _apply_rrf_citations(results: list[SearchResult]) -> list[SearchResult]:
     out = []
     for r in results:
         if r.citation is None:
-            meta = r.metadata or {}
-            citation = Citation(
-                chunk_id=r.chunk_id,
-                source_path=r.source_path,
-                source_type=r.source_type,
-                chunk_index=r.chunk_index,
-                heading_hierarchy=r.heading_hierarchy,
-                relevance_score=r.score,
-                score_kind="rrf",
-                page_start=meta.get("page_start"),
-                page_end=meta.get("page_end"),
-                package_id=meta.get("package_id"),
-                object_id=meta.get("object_id"),
-            )
+            citation = build_citation(r, "rrf")
             out.append(r.model_copy(update={"citation": citation}))
         else:
             out.append(r)

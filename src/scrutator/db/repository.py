@@ -876,11 +876,15 @@ def _build_hybrid_filter_clauses(
     object_types: list[str] | None = None,
     page_min: int | None = None,
     page_max: int | None = None,
+    include_damaged: bool = False,
 ) -> tuple[str, list[Any]]:
     """Build parameterized WHERE clauses applied identically across every candidate CTE."""
     clauses: list[str] = []
     params: list[Any] = []
     idx = start_idx
+
+    if not include_damaged:
+        clauses.append("AND COALESCE(c.metadata->>'quality_status', '') != 'DAMAGED'")
 
     if maturity is not None:
         clauses.append(f"AND c.metadata->>'maturity' = ANY(${idx}::text[])")
@@ -944,6 +948,7 @@ async def hybrid_search(
     object_types: list[str] | None = None,
     page_min: int | None = None,
     page_max: int | None = None,
+    include_damaged: bool = False,
 ) -> list[SearchResult]:
     """Hybrid search: dense cosine + indexed sparse lexical + FTS with RRF ranking.
 
@@ -978,6 +983,7 @@ async def hybrid_search(
             object_types=object_types,
             page_min=page_min,
             page_max=page_max,
+            include_damaged=include_damaged,
         )
         params: list[Any] = [
             vector,
@@ -1079,6 +1085,7 @@ async def hybrid_search(
             object_types=object_types,
             page_min=page_min,
             page_max=page_max,
+            include_damaged=include_damaged,
         )
         params = [
             vector,
@@ -3603,6 +3610,7 @@ async def fetch_chunks_by_ids(
     object_types: list[str] | None = None,
     page_min: int | None = None,
     page_max: int | None = None,
+    include_damaged: bool = False,
 ) -> list[SearchResult]:
     """Hydrate chunk rows by ID within one namespace, applying the same search filters."""
     if not chunk_ids:
@@ -3618,6 +3626,7 @@ async def fetch_chunks_by_ids(
         object_types=object_types,
         page_min=page_min,
         page_max=page_max,
+        include_damaged=include_damaged,
     )
     pool = await get_pool()
     async with acquire_search_connection(pool) as conn:

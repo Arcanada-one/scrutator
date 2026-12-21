@@ -26,6 +26,8 @@ from scrutator.metrics import metrics
 from scrutator.search.indexer import BatchIndexLimitError, _embed_single_document
 from scrutator.search.ingest_safety import scan_injection
 
+_INACTIVE_STATUSES = frozenset({"stale", "rejected"})
+
 
 def _sha256_prefixed(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -46,18 +48,40 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
     local_object_chunks: dict[str, tuple[str, str]] = {}
     all_texts: list[str] = []
 
-    provenance_base = {
+    provenance_base: dict[str, Any] = {
         "package_id": package_id,
         "book_id": manifest.book_id,
         "book_title": manifest.title,
         "book_language": manifest.language,
         "book_schema_version": manifest.schema_version,
         "manifest_sha256": manifest.content_sha256,
+        "content_sha256": manifest.content_sha256,
         "batch_index": request.batch_index,
         "batch_total": request.batch_total,
+        "kc2_admission": manifest.kc2_admission,
+        "damage_place_count": manifest.damage_place_count,
+        "rights_license_class": manifest.rights_license_class,
     }
+    for key, val in (
+        ("repository", manifest.repository),
+        ("source_commit", manifest.source_commit),
+        ("relative_path", manifest.relative_path),
+        ("revision_id", manifest.revision_id),
+        ("byte_digest", manifest.byte_digest),
+        ("semantic_content_digest", manifest.semantic_content_digest),
+        ("generation_id", manifest.generation_id),
+        ("semantics_status", manifest.semantics_status),
+        ("extraction_status", manifest.extraction_status),
+        ("quality_status", manifest.quality_status),
+        ("package_status", manifest.package_status),
+        ("publishable_layers", manifest.publishable_layers),
+        ("integrity_status", manifest.integrity_status),
+    ):
+        if val is not None:
+            provenance_base[key] = val
 
-    for doc_slice in request.document_slices:
+    doc_slices = [] if request.objects_only else request.document_slices
+    for doc_slice in doc_slices:
         doc_id = compute_doc_id(namespace, doc_slice.source_path)
         doc_hash = _sha256_prefixed(doc_slice.content)
         injection_stamp = scan_injection(doc_slice.content)
@@ -100,6 +124,8 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
 
     objects_indexed = 0
     for obj in request.objects:
+        if not request.include_inactive and obj.status in _INACTIVE_STATUSES:
+            continue
         obj_source_path = f"books/{package_id}/objects/{obj.object_id}"
         doc_id = compute_doc_id(namespace, obj_source_path)
         doc_hash = _sha256_prefixed(obj.content)
@@ -116,6 +142,16 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
         if obj.page is not None:
             meta["page_start"] = obj.page
             meta["page_end"] = obj.page_end if obj.page_end is not None else obj.page
+        for key, val in (
+            ("origin", obj.origin),
+            ("presented_as_author", obj.presented_as_author),
+            ("status", obj.status),
+            ("qualifiers", obj.qualifiers),
+            ("conditions", obj.conditions),
+            ("facets", obj.facets),
+        ):
+            if val is not None:
+                meta[key] = val
         meta["injection"] = injection_stamp
         meta["section"] = {
             "doc_id": doc_id,
@@ -168,10 +204,13 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
     # 4. Resolve relations by exact (package_id, object_id) -> chunk_id (never chunk_ids[0])
     edges_indexed = 0
     unresolved_relations = 0
-    if request.relations:
+    active_relations = [
+        rel for rel in request.relations if request.include_inactive or rel.status not in _INACTIVE_STATUSES
+    ]
+    if active_relations:
         referenced_object_ids = {
             oid
-            for rel in request.relations
+            for rel in active_relations
             for oid in (rel.source_object_id, rel.target_object_id)
             if oid not in local_object_chunks
         }
@@ -183,7 +222,7 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
         resolved_map = {**db_object_chunks, **local_object_chunks}
 
         resolved_relations: list[dict[str, Any]] = []
-        for rel in request.relations:
+        for rel in active_relations:
             src_info = resolved_map.get(rel.source_object_id)
             tgt_info = resolved_map.get(rel.target_object_id)
             if src_info is None or tgt_info is None:
@@ -191,6 +230,17 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
                 continue
             src_chunk_id, src_obj_type = src_info
             tgt_chunk_id, tgt_obj_type = tgt_info
+            rel_props = dict(rel.properties or {})
+            for key, val in (
+                ("origin", rel.origin),
+                ("presented_as_author", rel.presented_as_author),
+                ("status", rel.status),
+                ("qualifiers", rel.qualifiers),
+                ("conditions", rel.conditions),
+                ("facets", rel.facets),
+            ):
+                if val is not None:
+                    rel_props[key] = val
             resolved_relations.append(
                 {
                     "source_chunk_id": src_chunk_id,
@@ -203,7 +253,7 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
                     "weight": rel.weight,
                     "page": rel.page,
                     "evidence": rel.evidence,
-                    "properties": rel.properties,
+                    "properties": rel_props,
                 }
             )
         if resolved_relations:

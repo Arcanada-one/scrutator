@@ -810,3 +810,397 @@ def test_book_package_ingest_accepts_canonical_v2_aliases_and_nested_manifest():
         assert rels_passed[1]["page"] == 15
     finally:
         app.dependency_overrides.clear()
+
+
+# ── KC2 §4 Provenance, Admission Honesty, Rights Gate, PIP-R013 ──────
+
+
+@pytest.mark.asyncio
+async def test_book_package_ingest_persists_kc2_provenance_and_v2_semantic_contract():
+    req = BookPackageIngestRequest(
+        namespace="arcanada-books-kb",
+        package_id="pkg-kc2-001",
+        manifest=BookPackageManifest(
+            schema_version="book-package/2",
+            book_id="book-kc2-001",
+            title="KC2 Canon Book",
+            language="en",
+            content_sha256="sha256:" + "e" * 64,
+            repository="Arcanada-one/books-vault",
+            source_commit="deadbeef12345678",
+            relative_path="books/kc2-canon/package.json",
+            revision_id="rev-2026-12-21",
+            byte_digest="sha256:" + "1" * 64,
+            semantic_content_digest="sha256:" + "2" * 64,
+            generation_id="gen-42",
+            kc2_admission="admitted",
+            semantics_status="verified",
+            extraction_status="complete",
+            quality_status="OK",
+            damage_place_count=0,
+            package_status="published",
+            rights_license_class="third_party_restricted",
+            publishable_layers=["metadata", "objects"],
+            integrity_status="verified",
+        ),
+        document_slices=[
+            BookDocumentSlice(
+                source_path="books/pkg-kc2-001/document.md#part-0",
+                content='# Ch 1\n<a id="p0005"></a>\nBody text on page 5.',
+            )
+        ],
+        objects=[
+            BookPackageObject(
+                object_id="obj-1",
+                object_type="claim",
+                page=5,
+                page_end=6,
+                content="Author claim with qualifiers",
+                origin="extracted_direct",
+                presented_as_author=True,
+                status="active",
+                qualifiers={"certainty": "high"},
+                conditions=["under_load"],
+                facets={"domain": "systems"},
+            ),
+            BookPackageObject(
+                object_id="obj-2",
+                object_type="fact",
+                page=7,
+                content="Supporting fact",
+                origin="editorial_note",
+                presented_as_author=False,
+                status="active",
+            ),
+        ],
+        relations=[
+            BookPackageRelation(
+                source_object_id="obj-2",
+                target_object_id="obj-1",
+                relation="supports",
+                page=7,
+                origin="extracted_direct",
+                presented_as_author=True,
+                status="active",
+                qualifiers={"strength": "strong"},
+                conditions={"scope": "chapter_1"},
+                facets=["causal"],
+            )
+        ],
+    )
+
+    persisted_chunks: list[dict] = []
+
+    async def fake_replace(chunks, embeddings, sparse_weights, namespace_id, project_id=None, **_kw):
+        persisted_chunks.extend(chunks)
+        return len(chunks)
+
+    with (
+        patch("scrutator.search.book_ingest.upsert_namespace", new_callable=AsyncMock, return_value=11),
+        patch(
+            "scrutator.search.book_ingest._embed_single_document",
+            new_callable=AsyncMock,
+            side_effect=lambda texts: ([[0.1] * 1024 for _ in texts], [{"t": 1.0} for _ in texts]),
+        ),
+        patch("scrutator.search.book_ingest.replace_source_chunks_atomic", side_effect=fake_replace),
+        patch("scrutator.search.book_ingest.resolve_book_object_chunks", new_callable=AsyncMock, return_value={}),
+        patch(
+            "scrutator.search.book_ingest.upsert_book_relations", new_callable=AsyncMock, return_value=1
+        ) as mock_upsert_rels,
+    ):
+        resp = await ingest_book_package(req)
+
+    assert resp.chunks_indexed == 3
+    assert resp.objects_indexed == 2
+    assert resp.edges_indexed == 1
+
+    # Every chunk (document slice AND book_object) carries full KC2 §4 provenance + admission + rights
+    for chunk in persisted_chunks:
+        meta = chunk["metadata"]
+        assert meta["repository"] == "Arcanada-one/books-vault"
+        assert meta["source_commit"] == "deadbeef12345678"
+        assert meta["relative_path"] == "books/kc2-canon/package.json"
+        assert meta["revision_id"] == "rev-2026-12-21"
+        assert meta["byte_digest"] == "sha256:" + "1" * 64
+        assert meta["semantic_content_digest"] == "sha256:" + "2" * 64
+        assert meta["generation_id"] == "gen-42"
+        assert meta["kc2_admission"] == "admitted"
+        assert meta["semantics_status"] == "verified"
+        assert meta["extraction_status"] == "complete"
+        assert meta["quality_status"] == "OK"
+        assert meta["damage_place_count"] == 0
+        assert meta["package_status"] == "published"
+        assert meta["rights_license_class"] == "third_party_restricted"
+        assert meta["publishable_layers"] == ["metadata", "objects"]
+        assert meta["integrity_status"] == "verified"
+        assert meta["content_sha256"] == "sha256:" + "e" * 64
+
+    # KCBookObject/v2 fields preserved on object chunks (never silently stripped)
+    obj1_meta = persisted_chunks[1]["metadata"]
+    assert obj1_meta["origin"] == "extracted_direct"
+    assert obj1_meta["presented_as_author"] is True
+    assert obj1_meta["status"] == "active"
+    assert obj1_meta["qualifiers"] == {"certainty": "high"}
+    assert obj1_meta["conditions"] == ["under_load"]
+    assert obj1_meta["facets"] == {"domain": "systems"}
+
+    # KCBookRelation/v2 fields preserved into relation properties
+    rels_passed = mock_upsert_rels.await_args.kwargs["relations"]
+    assert len(rels_passed) == 1
+    rel_props = rels_passed[0]["properties"]
+    assert rel_props["origin"] == "extracted_direct"
+    assert rel_props["presented_as_author"] is True
+    assert rel_props["status"] == "active"
+    assert rel_props["qualifiers"] == {"strength": "strong"}
+    assert rel_props["conditions"] == {"scope": "chapter_1"}
+    assert rel_props["facets"] == ["causal"]
+
+
+@pytest.mark.asyncio
+async def test_book_package_ingest_objects_only_skips_document_slices():
+    req = BookPackageIngestRequest(
+        namespace="arcanada-books-kb",
+        package_id="pkg-obj-only",
+        manifest=BookPackageManifest(
+            book_id="book-obj-only",
+            title="Objects Only Book",
+            content_sha256="sha256:" + "f" * 64,
+        ),
+        objects_only=True,
+        document_slices=[
+            BookDocumentSlice(
+                source_path="books/pkg-obj-only/document.md#part-0",
+                content="# Ignored Slice\nThis slice must be skipped when objects_only=True.",
+            )
+        ],
+        objects=[
+            BookPackageObject(object_id="obj-1", object_type="fact", page=3, content="Indexed object"),
+        ],
+    )
+
+    persisted_chunks: list[dict] = []
+
+    async def fake_replace(chunks, embeddings, sparse_weights, namespace_id, project_id=None, **_kw):
+        persisted_chunks.extend(chunks)
+        return len(chunks)
+
+    with (
+        patch("scrutator.search.book_ingest.upsert_namespace", new_callable=AsyncMock, return_value=11),
+        patch(
+            "scrutator.search.book_ingest._embed_single_document",
+            new_callable=AsyncMock,
+            side_effect=lambda texts: ([[0.1] * 1024 for _ in texts], [{"t": 1.0} for _ in texts]),
+        ),
+        patch("scrutator.search.book_ingest.replace_source_chunks_atomic", side_effect=fake_replace),
+    ):
+        resp = await ingest_book_package(req)
+
+    assert resp.chunks_indexed == 1
+    assert resp.objects_indexed == 1
+    assert len(persisted_chunks) == 1
+    assert persisted_chunks[0]["source_type"] == "book_object"
+    assert persisted_chunks[0]["metadata"]["object_id"] == "obj-1"
+
+
+@pytest.mark.asyncio
+async def test_book_package_ingest_filters_stale_and_rejected_by_default():
+    def _make_req(*, include_inactive: bool) -> BookPackageIngestRequest:
+        return BookPackageIngestRequest(
+            namespace="arcanada-books-kb",
+            package_id="pkg-status-filter",
+            manifest=BookPackageManifest(
+                book_id="book-status-filter",
+                title="Status Filter Book",
+                content_sha256="sha256:" + "a" * 64,
+            ),
+            include_inactive=include_inactive,
+            objects=[
+                BookPackageObject(object_id="obj-ok", object_type="fact", content="Active fact", status="active"),
+                BookPackageObject(object_id="obj-none", object_type="fact", content="Unlabeled fact"),
+                BookPackageObject(object_id="obj-stale", object_type="fact", content="Stale fact", status="stale"),
+                BookPackageObject(
+                    object_id="obj-rejected", object_type="fact", content="Rejected fact", status="rejected"
+                ),
+            ],
+            relations=[
+                BookPackageRelation(
+                    source_object_id="obj-ok",
+                    target_object_id="obj-none",
+                    relation="supports",
+                    status="active",
+                ),
+                BookPackageRelation(
+                    source_object_id="obj-ok",
+                    target_object_id="obj-none",
+                    relation="cites",
+                    status="stale",
+                ),
+                BookPackageRelation(
+                    source_object_id="obj-ok",
+                    target_object_id="obj-none",
+                    relation="refutes",
+                    status="rejected",
+                ),
+            ],
+        )
+
+    async def _run(include_inactive: bool):
+        persisted: list[dict] = []
+
+        async def fake_replace(chunks, embeddings, sparse_weights, namespace_id, project_id=None, **_kw):
+            persisted.extend(chunks)
+            return len(chunks)
+
+        with (
+            patch("scrutator.search.book_ingest.upsert_namespace", new_callable=AsyncMock, return_value=11),
+            patch(
+                "scrutator.search.book_ingest._embed_single_document",
+                new_callable=AsyncMock,
+                side_effect=lambda texts: ([[0.1] * 1024 for _ in texts], [{"t": 1.0} for _ in texts]),
+            ),
+            patch("scrutator.search.book_ingest.replace_source_chunks_atomic", side_effect=fake_replace),
+            patch("scrutator.search.book_ingest.resolve_book_object_chunks", new_callable=AsyncMock, return_value={}),
+            patch(
+                "scrutator.search.book_ingest.upsert_book_relations",
+                new_callable=AsyncMock,
+                side_effect=lambda **kw: len(kw["relations"]),
+            ) as mock_rels,
+        ):
+            resp = await ingest_book_package(_make_req(include_inactive=include_inactive))
+        return resp, persisted, mock_rels.await_args.kwargs["relations"]
+
+    resp_default, chunks_default, rels_default = await _run(include_inactive=False)
+    assert resp_default.objects_indexed == 2
+    assert {c["metadata"]["object_id"] for c in chunks_default} == {"obj-ok", "obj-none"}
+    assert len(rels_default) == 1
+    assert rels_default[0]["relation"] == "supports"
+
+    resp_all, chunks_all, rels_all = await _run(include_inactive=True)
+    assert resp_all.objects_indexed == 4
+    assert {c["metadata"]["object_id"] for c in chunks_all} == {"obj-ok", "obj-none", "obj-stale", "obj-rejected"}
+    assert len(rels_all) == 3
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_excludes_damaged_by_default_and_allows_opt_in():
+    from scrutator.db.repository import hybrid_search
+
+    conn = AsyncMock()
+    conn.fetch.return_value = []
+    pool = _make_pool_mock(conn)
+
+    with patch("scrutator.db.repository.get_pool", new_callable=AsyncMock, return_value=pool):
+        await hybrid_search(
+            query_embedding=[0.1] * 1024,
+            query_text="damaged test",
+            namespace_id=5,
+            query_sparse={"damaged": 1.0},
+        )
+    sql_default = conn.fetch.call_args[0][0]
+    assert "COALESCE(c.metadata->>'quality_status', '') != 'DAMAGED'" in sql_default
+
+    conn.fetch.reset_mock()
+    with patch("scrutator.db.repository.get_pool", new_callable=AsyncMock, return_value=pool):
+        await hybrid_search(
+            query_embedding=[0.1] * 1024,
+            query_text="damaged test",
+            namespace_id=5,
+            query_sparse={"damaged": 1.0},
+            include_damaged=True,
+        )
+    sql_opt_in = conn.fetch.call_args[0][0]
+    assert "DAMAGED" not in sql_opt_in
+
+
+@pytest.mark.asyncio
+async def test_search_citation_projection_damaged_honesty_and_rights_gate():
+    clean_hit = SearchResult(
+        chunk_id=CHUNK_1,
+        content="Clean verified evidence on page 10.",
+        source_path="books/pkg-1/objects/obj-1",
+        source_type="book_object",
+        chunk_index=0,
+        score=0.04,
+        namespace="arcanada-books-kb",
+        metadata={
+            "package_id": "pkg-1",
+            "object_id": "obj-1",
+            "page_start": 10,
+            "page_end": 12,
+            "quality_status": "OK",
+            "damage_place_count": 0,
+            "kc2_admission": "admitted",
+            "rights_license_class": "third_party_restricted",
+            "content_sha256": "sha256:" + "c" * 64,
+            "repository": "Arcanada-one/books",
+            "source_commit": "abc1234",
+            "generation_id": "gen-7",
+            "origin": "extracted_direct",
+        },
+    )
+    damaged_hit = SearchResult(
+        chunk_id=CHUNK_2,
+        content="Corrupted OCR fragment.",
+        source_path="books/pkg-bad/objects/obj-bad",
+        source_type="book_object",
+        chunk_index=0,
+        score=0.05,
+        namespace="arcanada-books-kb",
+        metadata={
+            "package_id": "pkg-bad",
+            "object_id": "obj-bad",
+            "page_start": 4,
+            "page_end": 4,
+            "quality_status": "DAMAGED",
+            "damage_place_count": 17,
+            "kc2_admission": "not_measured",
+            "rights_license_class": "open",
+        },
+    )
+
+    with (
+        patch("scrutator.search.searcher.embed_single", new_callable=AsyncMock, return_value=[0.1] * 1024),
+        patch("scrutator.search.searcher.embed_sparse", new_callable=AsyncMock, return_value=[{"q": 1.0}]),
+        patch(
+            "scrutator.search.searcher.hybrid_search",
+            new_callable=AsyncMock,
+            return_value=[damaged_hit, clean_hit],
+        ),
+    ):
+        # Default: DAMAGED excluded, restricted verbatim retained unless opted into redaction
+        resp_default = await search(query="evidence", namespace_id=5)
+        assert [r.chunk_id for r in resp_default.results] == [CHUNK_1]
+        cit = resp_default.results[0].citation
+        assert cit is not None
+        assert cit.quality_status == "OK"
+        assert cit.damage_place_count == 0
+        assert cit.kc2_admission == "admitted"
+        assert cit.rights_license_class == "third_party_restricted"
+        assert cit.content_sha256 == "sha256:" + "c" * 64
+        assert cit.repository == "Arcanada-one/books"
+        assert cit.source_commit == "abc1234"
+        assert cit.generation_id == "gen-7"
+        assert cit.origin == "extracted_direct"
+        assert cit.dedup_key == "pkg-1:10:12"
+        assert resp_default.results[0].content == "Clean verified evidence on page 10."
+
+        # include_damaged=True + exclude_restricted_verbatim=True:
+        # DAMAGED hit is surfaced with honest quality_status/damage_place_count;
+        # third_party_restricted hit has verbatim content omitted while keeping citation metadata.
+        resp_opts = await search(
+            query="evidence",
+            namespace_id=5,
+            include_damaged=True,
+            exclude_restricted_verbatim=True,
+        )
+        assert [r.chunk_id for r in resp_opts.results] == [CHUNK_2, CHUNK_1]
+        assert resp_opts.results[0].citation is not None
+        assert resp_opts.results[0].citation.quality_status == "DAMAGED"
+        assert resp_opts.results[0].citation.damage_place_count == 17
+        assert resp_opts.results[0].citation.dedup_key == "pkg-bad:4:4"
+        assert resp_opts.results[0].content == "Corrupted OCR fragment."
+
+        assert resp_opts.results[1].content == ""
+        assert resp_opts.results[1].citation is not None
+        assert resp_opts.results[1].citation.rights_license_class == "third_party_restricted"
+        assert resp_opts.results[1].citation.dedup_key == "pkg-1:10:12"

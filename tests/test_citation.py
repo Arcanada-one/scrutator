@@ -130,6 +130,16 @@ class TestCitationShape:
             "package_id",
             "object_id",
             "graph_hop",
+            "quality_status",
+            "damage_place_count",
+            "kc2_admission",
+            "rights_license_class",
+            "content_sha256",
+            "repository",
+            "source_commit",
+            "generation_id",
+            "origin",
+            "dedup_key",
         }
         actual_keys = set(d.keys())
         assert expected_keys == actual_keys, f"Citation shape changed (ARCA-0180 contract broken). Got: {actual_keys}"

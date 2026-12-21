@@ -114,6 +114,22 @@ export const BookPackageManifestSchema = z.object({
     title: z.string(),
     language: z.string().optional(),
     content_sha256: z.string(),
+    repository: z.string().nullable().optional(),
+    source_commit: z.string().nullable().optional(),
+    relative_path: z.string().nullable().optional(),
+    revision_id: z.string().nullable().optional(),
+    byte_digest: z.string().nullable().optional(),
+    semantic_content_digest: z.string().nullable().optional(),
+    generation_id: z.string().nullable().optional(),
+    kc2_admission: z.string().optional(),
+    semantics_status: z.string().nullable().optional(),
+    extraction_status: z.string().nullable().optional(),
+    quality_status: z.enum(["OK", "DAMAGED"]).nullable().optional(),
+    damage_place_count: z.number().int().optional(),
+    package_status: z.string().nullable().optional(),
+    rights_license_class: z.string().optional(),
+    publishable_layers: z.array(z.string()).nullable().optional(),
+    integrity_status: z.string().nullable().optional(),
   });
 
 export const BookPackageObjectSchema = z.object({
@@ -123,6 +139,12 @@ export const BookPackageObjectSchema = z.object({
     page_end: z.number().int().nullable().optional(),
     content: z.string(),
     metadata: z.record(z.string(), z.unknown()).optional(),
+    origin: z.string().nullable().optional(),
+    presented_as_author: z.union([z.boolean(), z.string()]).nullable().optional(),
+    status: z.string().nullable().optional(),
+    qualifiers: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).nullable().optional(),
+    conditions: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).nullable().optional(),
+    facets: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).nullable().optional(),
   });
 
 export const BookPackageRelationSchema = z.object({
@@ -133,6 +155,12 @@ export const BookPackageRelationSchema = z.object({
     page: z.number().int().nullable().optional(),
     evidence: z.string().nullable().optional(),
     properties: z.record(z.string(), z.unknown()).optional(),
+    origin: z.string().nullable().optional(),
+    presented_as_author: z.union([z.boolean(), z.string()]).nullable().optional(),
+    status: z.string().nullable().optional(),
+    qualifiers: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).nullable().optional(),
+    conditions: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).nullable().optional(),
+    facets: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).nullable().optional(),
   });
 
 export const BookPackageIngestRequestSchema = z.object({
@@ -145,6 +173,8 @@ export const BookPackageIngestRequestSchema = z.object({
     objects: z.array(BookPackageObjectSchema).optional(),
     relations: z.array(BookPackageRelationSchema).optional(),
     project: z.string().nullable().optional(),
+    objects_only: z.boolean().optional(),
+    include_inactive: z.boolean().optional(),
   });
 
 export const BookPackageIngestResponseSchema = z.object({
@@ -277,6 +307,16 @@ export const CitationSchema = z.object({
     package_id: z.string().nullable().optional(),
     object_id: z.string().nullable().optional(),
     graph_hop: z.number().int().nullable().optional(),
+    quality_status: z.string().nullable().optional(),
+    damage_place_count: z.number().int().nullable().optional(),
+    kc2_admission: z.string().nullable().optional(),
+    rights_license_class: z.string().nullable().optional(),
+    content_sha256: z.string().nullable().optional(),
+    repository: z.string().nullable().optional(),
+    source_commit: z.string().nullable().optional(),
+    generation_id: z.string().nullable().optional(),
+    origin: z.string().nullable().optional(),
+    dedup_key: z.string().nullable().optional(),
   });
 
 export const CrossReferenceSchema = z.object({
@@ -844,6 +884,8 @@ export const SearchRequestSchema = z.object({
     graph_hops: z.number().int().optional(),
     graph_edge_types: z.array(z.string()).nullable().optional(),
     graph_weight: z.number().optional(),
+    include_damaged: z.boolean().optional(),
+    exclude_restricted_verbatim: z.boolean().optional(),
   });
 
 export const SearchResponseSchema = z.object({
