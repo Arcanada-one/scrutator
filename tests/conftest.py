@@ -114,3 +114,13 @@ def _isolated_introspection_cache():
     _verifier._introspection_cache.clear()
     yield
     _verifier._introspection_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_query_embed_cache():
+    """SRCH-EMBED-LATENCY-01: isolate the per-process query embedding cache between tests."""
+    from scrutator.search.embedder import clear_query_embed_cache
+
+    clear_query_embed_cache()
+    yield
+    clear_query_embed_cache()

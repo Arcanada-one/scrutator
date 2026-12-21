@@ -522,6 +522,7 @@ export const GraphTraverseRequestSchema = z.object({
 
 export const SearchTelemetrySchema = z.object({
     embed_ms: z.number().optional(),
+    embed_cache_hit: z.boolean().optional(),
     dense_ms: z.number().optional(),
     sparse_ms: z.number().optional(),
     fts_ms: z.number().optional(),

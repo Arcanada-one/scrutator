@@ -361,6 +361,7 @@ class SearchTelemetry(BaseModel):
     """Per-stage latency and retrieval telemetry (S2.6, additive schema_version=1)."""
 
     embed_ms: float = 0.0
+    embed_cache_hit: bool = False
     dense_ms: float = 0.0
     sparse_ms: float = 0.0
     fts_ms: float = 0.0

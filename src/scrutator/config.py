@@ -25,6 +25,14 @@ class Settings(BaseSettings):
     embedding_dense_sparse_max_retries: int = 1
     # SRCH-0038 (D7): the configured dense-embedder id, surfaced as provenance in POST /v1/fetch.
     embedding_model_id: str = "bge-m3"
+    # SRCH-EMBED-LATENCY-01: bounded in-process LRU+TTL cache for interactive query embeddings,
+    # keyed by sha256(model_id + "\0" + query_text) (zero query-text PII in logs/metrics).
+    # 0 max_size or 0 ttl_s disables caching.
+    query_embed_cache_max_size: int = Field(default=2048, ge=0)
+    query_embed_cache_ttl_s: float = Field(default=3600.0, ge=0.0)
+    # SRCH-EMBED-LATENCY-01: bound concurrent bulk ingest embedding calls so background
+    # ingestion does not starve interactive /v1/search embedding requests on CPU embedding-api.
+    ingest_embed_concurrency: int = Field(default=1, ge=1)
     # SRCH-0038 (D5): namespace whose documents are labelled trust_class="skill" (a routing hint,
     # NOT an execution authorization — see FetchResponse docstring / PRD D5).
     skills_namespace: str = "skills"

@@ -28,7 +28,12 @@ from scrutator.db.repository import (
     upsert_namespace,
     upsert_project,
 )
-from scrutator.search.embedder import embed_dense_sparse, embed_sparse, embed_texts
+from scrutator.search.embedder import (
+    embed_dense_sparse,
+    embed_sparse,
+    embed_texts,
+    get_ingest_embed_semaphore,
+)
 from scrutator.search.ingest_safety import scan_injection
 from scrutator.search.skill_promotions import (
     SKILL_PROMOTIONS,
@@ -1153,34 +1158,35 @@ def _enforce_pack_caps(prepared: list[_PreparedDocument], texts: list[str]) -> N
 
 
 async def _embed_batch(texts: list[str]) -> tuple[list[list[float]], list[dict[str, float]]]:
-    if settings.embedding_dense_sparse_enabled:
+    async with get_ingest_embed_semaphore():
+        if settings.embedding_dense_sparse_enabled:
+            try:
+                embeddings, sparse_weights = await embed_dense_sparse(texts)
+            except Exception:
+                logger.error("Dense-sparse embedding failed for batch")
+                raise _BatchEmbeddingError("dense_embedding_failed") from None
+            if not _valid_dense_embeddings(embeddings, len(texts)):
+                raise _BatchEmbeddingError("invalid_dense_embeddings")
+            if not _valid_sparse_embeddings(sparse_weights, len(texts)):
+                raise _BatchEmbeddingError("invalid_sparse_embeddings")
+            return embeddings, sparse_weights
+
         try:
-            embeddings, sparse_weights = await embed_dense_sparse(texts)
-        except Exception:
-            logger.error("Dense-sparse embedding failed for batch")
+            embeddings = await embed_texts(texts)
+        except Exception as exc:
+            _log_embedding_failure("Dense", exc)
             raise _BatchEmbeddingError("dense_embedding_failed") from None
         if not _valid_dense_embeddings(embeddings, len(texts)):
             raise _BatchEmbeddingError("invalid_dense_embeddings")
+
+        try:
+            sparse_weights = await embed_sparse(texts)
+        except Exception as exc:
+            _log_embedding_failure("Sparse", exc)
+            raise _BatchEmbeddingError("sparse_embedding_failed") from None
         if not _valid_sparse_embeddings(sparse_weights, len(texts)):
             raise _BatchEmbeddingError("invalid_sparse_embeddings")
         return embeddings, sparse_weights
-
-    try:
-        embeddings = await embed_texts(texts)
-    except Exception as exc:
-        _log_embedding_failure("Dense", exc)
-        raise _BatchEmbeddingError("dense_embedding_failed") from None
-    if not _valid_dense_embeddings(embeddings, len(texts)):
-        raise _BatchEmbeddingError("invalid_dense_embeddings")
-
-    try:
-        sparse_weights = await embed_sparse(texts)
-    except Exception as exc:
-        _log_embedding_failure("Sparse", exc)
-        raise _BatchEmbeddingError("sparse_embedding_failed") from None
-    if not _valid_sparse_embeddings(sparse_weights, len(texts)):
-        raise _BatchEmbeddingError("invalid_sparse_embeddings")
-    return embeddings, sparse_weights
 
 
 def _log_embedding_failure(stage: str, exception: Exception) -> None:
@@ -1259,27 +1265,28 @@ def _valid_sparse_embeddings(embeddings: object, expected_count: int) -> bool:
 
 
 async def _embed_single_document(texts: list[str]) -> tuple[list[list[float]], list[dict[str, float]]]:
-    if settings.embedding_dense_sparse_enabled:
-        embeddings, sparse_weights = await embed_dense_sparse(texts)
+    async with get_ingest_embed_semaphore():
+        if settings.embedding_dense_sparse_enabled:
+            embeddings, sparse_weights = await embed_dense_sparse(texts)
+            if not _valid_dense_embeddings(embeddings, len(texts)):
+                raise ValueError("invalid dense embeddings")
+            if not _valid_sparse_embeddings(sparse_weights, len(texts)):
+                raise ValueError("invalid sparse embeddings")
+            return embeddings, sparse_weights
+
+        embeddings = await embed_texts(texts)
         if not _valid_dense_embeddings(embeddings, len(texts)):
             raise ValueError("invalid dense embeddings")
-        if not _valid_sparse_embeddings(sparse_weights, len(texts)):
-            raise ValueError("invalid sparse embeddings")
+        try:
+            sparse_weights = await embed_sparse(texts)
+            if not _valid_sparse_embeddings(sparse_weights, len(texts)):
+                raise ValueError("invalid sparse embeddings")
+        except Exception:
+            # The legacy endpoint has always treated sparse indexing as optional.
+            # Persist explicit empty weights so dense replacement remains atomic.
+            logger.warning("Sparse indexing unavailable for single-source request")
+            sparse_weights = [{} for _ in texts]
         return embeddings, sparse_weights
-
-    embeddings = await embed_texts(texts)
-    if not _valid_dense_embeddings(embeddings, len(texts)):
-        raise ValueError("invalid dense embeddings")
-    try:
-        sparse_weights = await embed_sparse(texts)
-        if not _valid_sparse_embeddings(sparse_weights, len(texts)):
-            raise ValueError("invalid sparse embeddings")
-    except Exception:
-        # The legacy endpoint has always treated sparse indexing as optional.
-        # Persist explicit empty weights so dense replacement remains atomic.
-        logger.warning("Sparse indexing unavailable for single-source request")
-        sparse_weights = [{} for _ in texts]
-    return embeddings, sparse_weights
 
 
 async def index_document(

@@ -7,8 +7,15 @@ SRCH-0020: per-call client creation caused 503 after 2-3 index requests.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+from weakref import WeakKeyDictionary
 
 import httpx
 from tenacity import (
@@ -31,6 +38,147 @@ _COLBERT_API_MAX_BATCH_SIZE = 16
 _DENSE_DIMENSIONS = 1024
 _FLOAT32_MAX = 3.4028235e38
 _EXACT_FLOAT32_MAX = 3.4028234663852886e38
+
+# ── Bounded LRU + TTL query-embedding cache (SRCH-EMBED-LATENCY-01) ─
+
+
+def _query_cache_key(model_id: str, query_text: str) -> str:
+    """Hash (model_id, query_text) with SHA-256 so raw query text never appears in cache keys or logs."""
+    return hashlib.sha256(f"{model_id}\0{query_text}".encode()).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _QueryEmbedEntry:
+    dense: list[float]
+    sparse: dict[str, float] | None
+    has_sparse: bool
+    expires_at: float
+
+
+class QueryEmbeddingCache:
+    """Thread-safe bounded LRU + TTL in-process cache for interactive query embeddings."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._store: OrderedDict[str, _QueryEmbedEntry] = OrderedDict()
+
+    def get(
+        self,
+        model_id: str,
+        query_text: str,
+        *,
+        require_sparse: bool = False,
+    ) -> tuple[list[float], dict[str, float] | None] | None:
+        if settings.query_embed_cache_max_size <= 0 or settings.query_embed_cache_ttl_s <= 0:
+            return None
+        key = _query_cache_key(model_id, query_text)
+        now = self._clock()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            if now >= entry.expires_at:
+                del self._store[key]
+                return None
+            if require_sparse and not entry.has_sparse:
+                return None
+            self._store.move_to_end(key)
+            return list(entry.dense), (dict(entry.sparse) if entry.sparse is not None else None)
+
+    def put(
+        self,
+        model_id: str,
+        query_text: str,
+        dense: list[float],
+        sparse: dict[str, float] | None = None,
+        *,
+        has_sparse: bool = False,
+    ) -> None:
+        max_size = settings.query_embed_cache_max_size
+        ttl_s = settings.query_embed_cache_ttl_s
+        if max_size <= 0 or ttl_s <= 0:
+            return
+        key = _query_cache_key(model_id, query_text)
+        entry = _QueryEmbedEntry(
+            dense=list(dense),
+            sparse=dict(sparse) if sparse is not None else None,
+            has_sparse=has_sparse,
+            expires_at=self._clock() + ttl_s,
+        )
+        with self._lock:
+            self._store[key] = entry
+            self._store.move_to_end(key)
+            while len(self._store) > max_size:
+                self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._store)
+
+
+_query_embed_cache = QueryEmbeddingCache()
+
+
+def get_cached_query_embedding(
+    query_text: str,
+    *,
+    require_sparse: bool = False,
+    model_id: str | None = None,
+) -> tuple[list[float], dict[str, float] | None] | None:
+    """Look up a cached query embedding keyed by sha256(model_id + '\\0' + query_text)."""
+    return _query_embed_cache.get(
+        settings.embedding_model_id if model_id is None else model_id,
+        query_text,
+        require_sparse=require_sparse,
+    )
+
+
+def put_cached_query_embedding(
+    query_text: str,
+    dense: list[float],
+    sparse: dict[str, float] | None = None,
+    *,
+    has_sparse: bool = False,
+    model_id: str | None = None,
+) -> None:
+    """Store a query embedding in the bounded LRU + TTL cache."""
+    _query_embed_cache.put(
+        settings.embedding_model_id if model_id is None else model_id,
+        query_text,
+        dense,
+        sparse,
+        has_sparse=has_sparse,
+    )
+
+
+def clear_query_embed_cache() -> None:
+    """Clear the in-process query embedding cache."""
+    _query_embed_cache.clear()
+
+
+# ── Ingest embedding concurrency throttle (SRCH-EMBED-LATENCY-01) ───
+
+_ingest_embed_semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]] = (
+    WeakKeyDictionary()
+)
+
+
+def get_ingest_embed_semaphore() -> asyncio.Semaphore:
+    """Return the per-event-loop semaphore throttling bulk ingest embedding calls."""
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(settings.ingest_embed_concurrency))
+    entry = _ingest_embed_semaphores.get(loop)
+    if entry is None or entry[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _ingest_embed_semaphores[loop] = (limit, sem)
+        return sem
+    return entry[1]
+
 
 # ── Singleton httpx client ──────────────────────────────────────────
 

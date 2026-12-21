@@ -1204,3 +1204,110 @@ async def test_search_citation_projection_damaged_honesty_and_rights_gate():
         assert resp_opts.results[1].citation is not None
         assert resp_opts.results[1].citation.rights_license_class == "third_party_restricted"
         assert resp_opts.results[1].citation.dedup_key == "pkg-1:10:12"
+
+
+# ── SRCH-EMBED-LATENCY-01: Query embedding LRU+TTL cache & ingest semaphore ──
+
+
+@pytest.mark.asyncio
+async def test_search_query_embed_cache_miss_then_hit_avoids_second_embed_call():
+    from scrutator.metrics import metrics
+
+    before_hits = metrics._embed_cache_hits
+    before_misses = metrics._embed_cache_misses
+
+    with (
+        patch("scrutator.search.searcher.embed_single", new_callable=AsyncMock, return_value=[0.25] * 1024) as m_dense,
+        patch(
+            "scrutator.search.searcher.embed_sparse", new_callable=AsyncMock, return_value=[{"cache": 1.5}]
+        ) as m_sparse,
+        patch("scrutator.search.searcher.hybrid_search", new_callable=AsyncMock, return_value=[]),
+    ):
+        resp_miss = await search(query="unique latency query", namespace_id=5, use_sparse=True)
+        resp_hit = await search(query="unique latency query", namespace_id=5, use_sparse=True)
+
+    assert resp_miss.telemetry is not None
+    assert resp_miss.telemetry.embed_cache_hit is False
+    assert resp_hit.telemetry is not None
+    assert resp_hit.telemetry.embed_cache_hit is True
+    # Zero second HTTP embed call on cache hit
+    m_dense.assert_awaited_once_with("unique latency query")
+    m_sparse.assert_awaited_once_with(["unique latency query"])
+    assert metrics._embed_cache_misses == before_misses + 1
+    assert metrics._embed_cache_hits == before_hits + 1
+
+    rendered = metrics.render()
+    assert "# TYPE scrutator_embed_cache_hits_total counter" in rendered
+    assert "# TYPE scrutator_embed_cache_misses_total counter" in rendered
+
+
+def test_query_embed_cache_ttl_expiry_lru_eviction_and_sha256_key():
+    from scrutator.search.embedder import QueryEmbeddingCache, _query_cache_key
+
+    now = [100.0]
+    cache = QueryEmbeddingCache(clock=lambda: now[0])
+
+    with (
+        patch.object(settings, "query_embed_cache_max_size", 2),
+        patch.object(settings, "query_embed_cache_ttl_s", 10.0),
+    ):
+        cache.put("bge-m3", "secret query A", [1.0] * 4, {"a": 1.0}, has_sparse=True)
+        cache.put("bge-m3", "secret query B", [2.0] * 4, {"b": 1.0}, has_sparse=True)
+
+        # Raw query text never stored in keys (sha256(model_id + "\0" + query_text))
+        expected_key_a = _query_cache_key("bge-m3", "secret query A")
+        assert expected_key_a in cache._store
+        assert all("secret query" not in k for k in cache._store)
+        # Model ID isolates cache keys
+        assert cache.get("other-model", "secret query A", require_sparse=True) is None
+
+        # Touch A so B becomes least-recently-used; inserting C evicts B, keeps A & C
+        assert cache.get("bge-m3", "secret query A", require_sparse=True) == ([1.0] * 4, {"a": 1.0})
+        cache.put("bge-m3", "secret query C", [3.0] * 4, {"c": 1.0}, has_sparse=True)
+        assert len(cache) == 2
+        assert cache.get("bge-m3", "secret query B", require_sparse=True) is None
+        assert cache.get("bge-m3", "secret query A", require_sparse=True) == ([1.0] * 4, {"a": 1.0})
+        assert cache.get("bge-m3", "secret query C", require_sparse=True) == ([3.0] * 4, {"c": 1.0})
+
+        # Advance clock past TTL -> entry expires
+        now[0] += 10.1
+        assert cache.get("bge-m3", "secret query A", require_sparse=True) is None
+        assert cache.get("bge-m3", "secret query C", require_sparse=True) is None
+
+
+@pytest.mark.asyncio
+async def test_ingest_embed_semaphore_bounds_bulk_concurrency():
+    import asyncio
+
+    from scrutator.search.indexer import _embed_single_document
+
+    in_flight = 0
+    max_in_flight = 0
+
+    async def slow_dense(texts: list[str]) -> list[list[float]]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.02)
+            return [[0.1] * 1024 for _ in texts]
+        finally:
+            in_flight -= 1
+
+    with (
+        patch.object(settings, "ingest_embed_concurrency", 1),
+        patch.object(settings, "embedding_dense_sparse_enabled", False),
+        patch("scrutator.search.indexer.embed_texts", side_effect=slow_dense),
+        patch(
+            "scrutator.search.indexer.embed_sparse",
+            new_callable=AsyncMock,
+            side_effect=lambda texts: [{"tok": 1.0} for _ in texts],
+        ),
+    ):
+        await asyncio.gather(
+            _embed_single_document(["doc-1"]),
+            _embed_single_document(["doc-2"]),
+            _embed_single_document(["doc-3"]),
+        )
+
+    assert max_in_flight == 1

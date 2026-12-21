@@ -20,7 +20,12 @@ from scrutator.db.models import (
 )
 from scrutator.db.repository import fetch_chunks_by_ids, hybrid_search, traverse_graph
 from scrutator.metrics import metrics
-from scrutator.search.embedder import embed_single, embed_sparse
+from scrutator.search.embedder import (
+    embed_single,
+    embed_sparse,
+    get_cached_query_embedding,
+    put_cached_query_embedding,
+)
 from scrutator.search.ingest_safety import source_trust_tier
 from scrutator.search.reranker import rerank
 
@@ -116,16 +121,32 @@ async def search(
     """
     start = time.monotonic()
 
-    # 1. Embed query (dense + optional sparse)
+    # 1. Embed query (dense + optional sparse) with bounded LRU + TTL cache
     embed_start = time.monotonic()
-    query_embedding = await embed_single(query)
-    query_sparse: dict[str, float] | None = None
-    if use_sparse:
-        try:
-            sparse_results = await embed_sparse([query])
-            query_sparse = sparse_results[0] if sparse_results else None
-        except Exception:
-            query_sparse = None  # Fallback to 2-way RRF if sparse fails
+    embed_cache_hit = False
+    cached_embed = get_cached_query_embedding(query, require_sparse=use_sparse)
+    if cached_embed is not None:
+        query_embedding, query_sparse = cached_embed
+        embed_cache_hit = True
+        metrics.inc_embed_cache_hit()
+    else:
+        metrics.inc_embed_cache_miss()
+        query_embedding = await embed_single(query)
+        query_sparse = None
+        sparse_ok = False
+        if use_sparse:
+            try:
+                sparse_results = await embed_sparse([query])
+                query_sparse = sparse_results[0] if sparse_results else None
+                sparse_ok = query_sparse is not None
+            except Exception:
+                query_sparse = None  # Fallback to 2-way RRF if sparse fails
+        put_cached_query_embedding(
+            query,
+            query_embedding,
+            query_sparse,
+            has_sparse=sparse_ok,
+        )
     embed_ms = (time.monotonic() - embed_start) * 1000.0
 
     # 2. Hybrid SQL retrieval (dense + optional indexed sparse + FTS)
@@ -281,6 +302,7 @@ async def search(
 
     telemetry = SearchTelemetry(
         embed_ms=round(embed_ms, 2),
+        embed_cache_hit=embed_cache_hit,
         dense_ms=round(dense_ms, 2),
         sparse_ms=round(sparse_ms, 2),
         fts_ms=round(fts_ms, 2),
