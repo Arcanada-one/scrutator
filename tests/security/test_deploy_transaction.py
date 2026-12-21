@@ -927,7 +927,8 @@ def test_ci_workflow_uses_trusted_self_hosted_validation_only() -> None:
 
     assert "permissions:\n  contents: read" in workflow
     assert "pull_request:" in workflow
-    assert "runs-on: [self-hosted, linux, ci-general, docker]" in workflow
+    assert "runs-on: ubuntu-latest" in workflow
+    assert "runner_labels: '[\"ubuntu-latest\"]'" in workflow
     assert 'SCRUTATOR_REQUIRE_DOCKER_SEMANTIC_TEST: "1"' in workflow
     assert "github.event.pull_request.head.repo.full_name == github.repository" in workflow
     assert "ubuntu-24.04" not in workflow
@@ -969,12 +970,12 @@ def test_deploy_workflow_uses_trusted_semantic_gate_and_restricted_runner_group(
     uses = re.findall(r"^\s*uses:\s*\S+@([^\s#]+)", workflow, flags=re.MULTILINE)
     assert uses
     assert all(re.fullmatch(r"[0-9a-f]{40}", revision) for revision in uses)
-    # A2-315: the exact-target gate runs on the dedicated `deploy-gate` lane (runners carry ONLY that
-    # label and have docker), not on ci-general where KC2 batteries held every slot for hours.
-    assert "runs-on: [deploy-gate]" in workflow
+    # Public repo pre-deploy gates run on ubuntu-latest (native Docker + Compose;
+    # approved per DEUS-Arcana #16977 / DEVIL-Arcana #16983) while keeping deploy on arcana-prd-host.
+    assert "runs-on: ubuntu-latest" in workflow
     assert not re.search(r"runs-on:.*ci-general", workflow)
     assert "uses: Arcanada-one/datarim/.github/workflows/network-exposure-lint.yml@" in workflow
-    assert 'runner_labels: \'["self-hosted","linux","arcana-prod"]\'' in workflow
+    assert "runner_labels: '[\"ubuntu-latest\"]'" in workflow
     assert "ubuntu-24.04" not in workflow
     assert "ruff check src/ tests/" in workflow
     assert "ruff format --check src/ tests/" in workflow

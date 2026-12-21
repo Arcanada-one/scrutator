@@ -14,13 +14,12 @@ jobs:
     with:
       compose_paths: docker-compose.yml
       datarim_ref: 2ef3dc606919c1b82c5fb440b49519f7f2a1e293
-      runner_labels: '["self-hosted","linux","arcana-prod"]'
+      runner_labels: '["ubuntu-latest"]'
 
   verify-exact-target:
-    # A2-315: pre-deploy gates run on the dedicated `deploy-gate` lane, not on `ci-general`, where
-    # KC2 batteries held all five slots for hours (argana 95 min, muneral 150 min in the queue on
-    # 2026-09-24/25). The lane's runners carry ONLY that label (--no-default-labels): nothing else lands there.
-    runs-on: [deploy-gate]
+    # Public repo pre-deploy gate runs on ubuntu-latest (native Docker + Compose for
+    # SCRUTATOR_REQUIRE_DOCKER_SEMANTIC_TEST=1; approved per DEUS-Arcana #16977 / DEVIL-Arcana #16983).
+    runs-on: ubuntu-latest
     steps:
       - name: Check out reviewed source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

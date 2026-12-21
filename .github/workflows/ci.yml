@@ -28,11 +28,11 @@ jobs:
     with:
       compose_paths: docker-compose.yml
       datarim_ref: 2ef3dc606919c1b82c5fb440b49519f7f2a1e293
-      runner_labels: '["self-hosted","linux","arcana-prod"]'
+      runner_labels: '["ubuntu-latest"]'
 
   lint-and-test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, ci-general, docker]
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
