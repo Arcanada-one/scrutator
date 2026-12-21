@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     # SRCH-EMBED-LATENCY-01: bound concurrent bulk ingest embedding calls so background
     # ingestion does not starve interactive /v1/search embedding requests on CPU embedding-api.
     ingest_embed_concurrency: int = Field(default=1, ge=1)
+    # SRCH-EMBED-LATENCY-01: omit embed_cache_hit from /v1/search wire JSON by default until
+    # strict downstream output schemas (Custodium additionalProperties=false) admit the field.
+    telemetry_include_cache_hit: bool = False
     # SRCH-0038 (D5): namespace whose documents are labelled trust_class="skill" (a routing hint,
     # NOT an execution authorization — see FetchResponse docstring / PRD D5).
     skills_namespace: str = "skills"

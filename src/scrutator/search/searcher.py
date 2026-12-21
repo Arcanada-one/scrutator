@@ -302,7 +302,7 @@ async def search(
 
     telemetry = SearchTelemetry(
         embed_ms=round(embed_ms, 2),
-        embed_cache_hit=embed_cache_hit,
+        embed_cache_hit=embed_cache_hit if settings.telemetry_include_cache_hit else None,
         dense_ms=round(dense_ms, 2),
         sparse_ms=round(sparse_ms, 2),
         fts_ms=round(fts_ms, 2),

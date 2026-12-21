@@ -7,7 +7,7 @@ import re
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, field_validator, model_serializer, model_validator
 
 
 class NamespaceCreate(BaseModel):
@@ -361,7 +361,7 @@ class SearchTelemetry(BaseModel):
     """Per-stage latency and retrieval telemetry (S2.6, additive schema_version=1)."""
 
     embed_ms: float = 0.0
-    embed_cache_hit: bool = False
+    embed_cache_hit: bool | None = None
     dense_ms: float = 0.0
     sparse_ms: float = 0.0
     fts_ms: float = 0.0
@@ -372,6 +372,13 @@ class SearchTelemetry(BaseModel):
     returned_tokens: int = 0
     rrf_mode: Literal["2way", "3way", "4way"] = "2way"
     rerank_used: bool = False
+
+    @model_serializer(mode="wrap")
+    def _serialize_telemetry(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("embed_cache_hit") is None:
+            data.pop("embed_cache_hit", None)
+        return data
 
 
 class SearchResponse(BaseModel):

@@ -1216,6 +1216,8 @@ async def test_search_query_embed_cache_miss_then_hit_avoids_second_embed_call()
     before_hits = metrics._embed_cache_hits
     before_misses = metrics._embed_cache_misses
 
+    # Default: telemetry_include_cache_hit=False omits embed_cache_hit from wire JSON
+    # for strict downstream schemas (e.g. Custodium additionalProperties=false).
     with (
         patch("scrutator.search.searcher.embed_single", new_callable=AsyncMock, return_value=[0.25] * 1024) as m_dense,
         patch(
@@ -1227,14 +1229,37 @@ async def test_search_query_embed_cache_miss_then_hit_avoids_second_embed_call()
         resp_hit = await search(query="unique latency query", namespace_id=5, use_sparse=True)
 
     assert resp_miss.telemetry is not None
-    assert resp_miss.telemetry.embed_cache_hit is False
+    assert resp_miss.telemetry.embed_cache_hit is None
+    assert "embed_cache_hit" not in resp_miss.telemetry.model_dump()
     assert resp_hit.telemetry is not None
-    assert resp_hit.telemetry.embed_cache_hit is True
+    assert resp_hit.telemetry.embed_cache_hit is None
+    assert "embed_cache_hit" not in resp_hit.telemetry.model_dump()
     # Zero second HTTP embed call on cache hit
     m_dense.assert_awaited_once_with("unique latency query")
     m_sparse.assert_awaited_once_with(["unique latency query"])
     assert metrics._embed_cache_misses == before_misses + 1
     assert metrics._embed_cache_hits == before_hits + 1
+
+    # Opt-in: telemetry_include_cache_hit=True exposes embed_cache_hit on wire JSON
+    with (
+        patch.object(settings, "telemetry_include_cache_hit", True),
+        patch("scrutator.search.searcher.embed_single", new_callable=AsyncMock, return_value=[0.5] * 1024) as m_dense2,
+        patch(
+            "scrutator.search.searcher.embed_sparse", new_callable=AsyncMock, return_value=[{"optin": 1.0}]
+        ) as m_sparse2,
+        patch("scrutator.search.searcher.hybrid_search", new_callable=AsyncMock, return_value=[]),
+    ):
+        resp_opt_miss = await search(query="opt-in cache telemetry query", namespace_id=5, use_sparse=True)
+        resp_opt_hit = await search(query="opt-in cache telemetry query", namespace_id=5, use_sparse=True)
+
+    assert resp_opt_miss.telemetry is not None
+    assert resp_opt_miss.telemetry.embed_cache_hit is False
+    assert resp_opt_miss.telemetry.model_dump()["embed_cache_hit"] is False
+    assert resp_opt_hit.telemetry is not None
+    assert resp_opt_hit.telemetry.embed_cache_hit is True
+    assert resp_opt_hit.telemetry.model_dump()["embed_cache_hit"] is True
+    m_dense2.assert_awaited_once_with("opt-in cache telemetry query")
+    m_sparse2.assert_awaited_once_with(["opt-in cache telemetry query"])
 
     rendered = metrics.render()
     assert "# TYPE scrutator_embed_cache_hits_total counter" in rendered
