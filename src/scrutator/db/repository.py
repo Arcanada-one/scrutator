@@ -1513,35 +1513,53 @@ async def get_chunks_by_source_path(
     source_path: str,
     namespace_id: int | None = None,
     include_content: bool = True,
+    include_metadata: bool = True,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[ChunkLookupResult]:
-    """Lookup chunks by source_path. Returns chunk info ordered by chunk_index."""
+    """Lookup chunks by source_path. Returns chunk info ordered by source_path, chunk_index."""
     preview_expr = "LEFT(content, 200) AS content_preview" if include_content else "'' AS content_preview"
+    if include_metadata:
+        hash_expr = "content_hash"
+        meta_expr = "metadata"
+    else:
+        hash_expr = (
+            "COALESCE("
+            "NULLIF(metadata->'section'->>'doc_content_hash', ''), "
+            "NULLIF(metadata->>'content_hash', ''), "
+            "content_hash"
+            ") AS content_hash"
+        )
+        meta_expr = "'{}'::jsonb AS metadata"
+    conditions = ["source_path = $1"]
+    params: list[Any] = [source_path]
+    if namespace_id is not None:
+        params.append(namespace_id)
+        conditions.append(f"namespace_id = ${len(params)}")
+    where_clause = " AND ".join(conditions)
+    pagination = ""
+    if limit is not None:
+        params.append(limit)
+        pagination += f"\n            LIMIT ${len(params)}"
+    if offset > 0:
+        params.append(offset)
+        pagination += f"\n            OFFSET ${len(params)}"
     pool = await get_pool()
     async with pool.acquire() as conn:
-        if namespace_id is not None:
-            rows = await conn.fetch(
-                f"""
-                SELECT id::text AS chunk_id, chunk_index, source_type, source_path,
-                       {preview_expr}, content_hash, metadata
-                FROM chunks
-                WHERE source_path = $1 AND namespace_id = $2
-                ORDER BY chunk_index
-                """,
-                source_path,
-                namespace_id,
-            )
-        else:
-            rows = await conn.fetch(
-                f"""
-                SELECT id::text AS chunk_id, chunk_index, source_type, source_path,
-                       {preview_expr}, content_hash, metadata
-                FROM chunks
-                WHERE source_path = $1
-                ORDER BY chunk_index
-                """,
-                source_path,
-            )
-    return [_row_to_chunk_lookup(row, include_content=include_content) for row in rows]
+        rows = await conn.fetch(
+            f"""
+            SELECT id::text AS chunk_id, chunk_index, source_type, source_path,
+                   {preview_expr}, {hash_expr}, {meta_expr}
+            FROM chunks
+            WHERE {where_clause}
+            ORDER BY source_path, chunk_index{pagination}
+            """,
+            *params,
+        )
+    return [
+        _row_to_chunk_lookup(row, include_content=include_content, include_metadata=include_metadata)
+        for row in rows
+    ]
 
 
 async def get_chunks_by_package_id(
@@ -1549,9 +1567,24 @@ async def get_chunks_by_package_id(
     namespace_id: int | None = None,
     source_path: str | None = None,
     include_content: bool = True,
+    include_metadata: bool = True,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[ChunkLookupResult]:
     """Lookup chunks by metadata->>'package_id' (and optional namespace_id / source_path)."""
     preview_expr = "LEFT(content, 200) AS content_preview" if include_content else "'' AS content_preview"
+    if include_metadata:
+        hash_expr = "content_hash"
+        meta_expr = "metadata"
+    else:
+        hash_expr = (
+            "COALESCE("
+            "NULLIF(metadata->'section'->>'doc_content_hash', ''), "
+            "NULLIF(metadata->>'content_hash', ''), "
+            "content_hash"
+            ") AS content_hash"
+        )
+        meta_expr = "'{}'::jsonb AS metadata"
     conditions = ["metadata->>'package_id' = $1"]
     params: list[Any] = [package_id]
     if namespace_id is not None:
@@ -1561,19 +1594,29 @@ async def get_chunks_by_package_id(
         params.append(source_path)
         conditions.append(f"source_path = ${len(params)}")
     where_clause = " AND ".join(conditions)
+    pagination = ""
+    if limit is not None:
+        params.append(limit)
+        pagination += f"\n            LIMIT ${len(params)}"
+    if offset > 0:
+        params.append(offset)
+        pagination += f"\n            OFFSET ${len(params)}"
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
             SELECT id::text AS chunk_id, chunk_index, source_type, source_path,
-                   {preview_expr}, content_hash, metadata
+                   {preview_expr}, {hash_expr}, {meta_expr}
             FROM chunks
             WHERE {where_clause}
-            ORDER BY source_path, chunk_index
+            ORDER BY source_path, chunk_index{pagination}
             """,
             *params,
         )
-    return [_row_to_chunk_lookup(row, include_content=include_content) for row in rows]
+    return [
+        _row_to_chunk_lookup(row, include_content=include_content, include_metadata=include_metadata)
+        for row in rows
+    ]
 
 
 def _resolve_chunk_content_hash(row: Any, meta: dict[str, Any]) -> str | None:
@@ -1595,7 +1638,12 @@ def _resolve_chunk_content_hash(row: Any, meta: dict[str, Any]) -> str | None:
     return None
 
 
-def _row_to_chunk_lookup(row: Any, *, include_content: bool = True) -> ChunkLookupResult:
+def _row_to_chunk_lookup(
+    row: Any,
+    *,
+    include_content: bool = True,
+    include_metadata: bool = True,
+) -> ChunkLookupResult:
     meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
     preview = (row["content_preview"] or "") if include_content else ""
     return ChunkLookupResult(
@@ -1605,7 +1653,7 @@ def _row_to_chunk_lookup(row: Any, *, include_content: bool = True) -> ChunkLook
         source_type=row["source_type"],
         content_preview=preview,
         content_hash=_resolve_chunk_content_hash(row, meta),
-        metadata=meta,
+        metadata=meta if include_metadata else {},
     )
 
 

@@ -6,7 +6,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 
@@ -677,6 +677,9 @@ async def get_chunks(
     namespace: str | None = None,
     package_id: str | None = None,
     include_content: bool = True,
+    include_metadata: bool = True,
+    limit: int | None = Query(default=None, ge=1),
+    offset: int = Query(default=0, ge=0),
     ctx: TenantContext = Depends(require_tenant_context),
 ) -> list[ChunkLookupResult]:
     clean_source_path = source_path.strip() if source_path and source_path.strip() else None
@@ -694,12 +697,18 @@ async def get_chunks(
                 namespace_id=namespace_id,
                 source_path=clean_source_path,
                 include_content=include_content,
+                include_metadata=include_metadata,
+                limit=limit,
+                offset=offset,
             )
         assert clean_source_path is not None
         return await get_chunks_by_source_path(
             clean_source_path,
             namespace_id,
             include_content=include_content,
+            include_metadata=include_metadata,
+            limit=limit,
+            offset=offset,
         )
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"Chunk lookup failed: {e}") from e

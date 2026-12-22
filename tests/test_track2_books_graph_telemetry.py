@@ -684,6 +684,9 @@ def test_chunks_endpoint_accepts_package_id_and_returns_list():
             namespace_id=5,
             source_path=None,
             include_content=True,
+            include_metadata=True,
+            limit=None,
+            offset=0,
         )
     finally:
         app.dependency_overrides.clear()
@@ -737,6 +740,9 @@ def test_chunks_endpoint_include_content_false_forwards_flag_and_projects_conten
             namespace_id=5,
             source_path=None,
             include_content=False,
+            include_metadata=True,
+            limit=None,
+            offset=0,
         )
     finally:
         app.dependency_overrides.clear()

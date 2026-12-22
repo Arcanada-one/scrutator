@@ -244,6 +244,82 @@ class TestGetChunksBySourcePath:
             assert "'' AS content_preview" in sql
             assert "LEFT(content, 200)" not in sql
 
+    @pytest.mark.asyncio
+    async def test_include_metadata_false_and_pagination_source_path(self):
+        pool, conn = _mock_pool()
+        doc_hash = "sha256:" + "d" * 64
+        conn.fetch.return_value = [
+            {
+                "chunk_id": "uuid-2",
+                "chunk_index": 2,
+                "source_type": "markdown",
+                "source_path": "wiki/AI/ML.md",
+                "content_preview": "",
+                "content_hash": doc_hash,
+                "metadata": {"section": {"doc_content_hash": doc_hash}, "big": "payload"},
+            },
+        ]
+
+        with patch("scrutator.db.repository.get_pool", return_value=pool):
+            from scrutator.db.repository import get_chunks_by_source_path
+
+            results = await get_chunks_by_source_path(
+                "wiki/AI/ML.md",
+                namespace_id=1,
+                include_content=False,
+                include_metadata=False,
+                limit=50,
+                offset=10,
+            )
+            assert len(results) == 1
+            assert results[0].metadata == {}
+            assert results[0].content_hash == doc_hash
+            sql = conn.fetch.call_args[0][0]
+            params = conn.fetch.call_args[0][1:]
+            assert "'{}'::jsonb AS metadata" in sql
+            assert "ORDER BY source_path, chunk_index" in sql
+            assert "LIMIT $3" in sql
+            assert "OFFSET $4" in sql
+            assert params == ("wiki/AI/ML.md", 1, 50, 10)
+
+    @pytest.mark.asyncio
+    async def test_include_metadata_false_and_pagination_package_id(self):
+        pool, conn = _mock_pool()
+        doc_hash = "sha256:" + "e" * 64
+        conn.fetch.return_value = [
+            {
+                "chunk_id": "uuid-3",
+                "chunk_index": 0,
+                "source_type": "book_object",
+                "source_path": "books/pkg-1/objects/obj-1",
+                "content_preview": "",
+                "content_hash": doc_hash,
+                "metadata": {},
+            },
+        ]
+
+        with patch("scrutator.db.repository.get_pool", return_value=pool):
+            from scrutator.db.repository import get_chunks_by_package_id
+
+            results = await get_chunks_by_package_id(
+                "pkg-1",
+                namespace_id=5,
+                include_content=False,
+                include_metadata=False,
+                limit=100,
+                offset=200,
+            )
+            assert len(results) == 1
+            assert results[0].metadata == {}
+            assert results[0].content_hash == doc_hash
+            sql = conn.fetch.call_args[0][0]
+            params = conn.fetch.call_args[0][1:]
+            assert "'{}'::jsonb AS metadata" in sql
+            assert "ORDER BY source_path, chunk_index" in sql
+            assert "LIMIT $3" in sql
+            assert "OFFSET $4" in sql
+            assert params == ("pkg-1", 5, 100, 200)
+
 
 # ── API tests ─────────────────────────────────────────────────────
 
@@ -322,4 +398,61 @@ class TestChunkLookupAPI:
             assert len(data) == 1
             assert data[0]["content_hash"] == doc_hash
             assert data[0]["content_preview"] == ""
-            mock_lookup.assert_awaited_once_with("wiki/AI/ML.md", 1, include_content=False)
+            mock_lookup.assert_awaited_once_with(
+                "wiki/AI/ML.md",
+                1,
+                include_content=False,
+                include_metadata=True,
+                limit=None,
+                offset=0,
+            )
+
+    def test_get_chunks_endpoint_include_metadata_false_and_pagination(self):
+        doc_hash = "sha256:" + "f" * 64
+        mock_results = [
+            ChunkLookupResult(
+                chunk_id="uuid-2",
+                chunk_index=1,
+                source_path="wiki/AI/ML.md",
+                source_type="markdown",
+                content_preview="",
+                content_hash=doc_hash,
+                metadata={},
+            ),
+        ]
+
+        from scrutator.health import app
+
+        with (
+            patch(
+                "scrutator.health.get_chunks_by_source_path",
+                new_callable=AsyncMock,
+                return_value=mock_results,
+            ) as mock_lookup,
+            patch("scrutator.health.get_namespaces", new_callable=AsyncMock, return_value=[]),
+            override_tenant_context(app),
+        ):
+            client = TestClient(app, raise_server_exceptions=False)
+            resp = client.get(
+                "/v1/chunks",
+                params={
+                    "source_path": "wiki/AI/ML.md",
+                    "include_content": "false",
+                    "include_metadata": "false",
+                    "limit": "250",
+                    "offset": "500",
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert len(data) == 1
+            assert data[0]["metadata"] == {}
+            assert data[0]["content_hash"] == doc_hash
+            mock_lookup.assert_awaited_once_with(
+                "wiki/AI/ML.md",
+                1,
+                include_content=False,
+                include_metadata=False,
+                limit=250,
+                offset=500,
+            )
