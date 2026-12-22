@@ -268,6 +268,7 @@ export const ChunkLookupResultSchema = z.object({
     source_path: z.string(),
     source_type: z.string(),
     content_preview: z.string().optional(),
+    content_hash: z.string().nullable().optional(),
     metadata: z.record(z.string(), z.unknown()).optional(),
   });
 

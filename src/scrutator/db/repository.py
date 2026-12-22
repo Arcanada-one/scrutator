@@ -1512,15 +1512,17 @@ async def get_stats(namespace_ids: frozenset[int]) -> dict[str, Any]:
 async def get_chunks_by_source_path(
     source_path: str,
     namespace_id: int | None = None,
+    include_content: bool = True,
 ) -> list[ChunkLookupResult]:
     """Lookup chunks by source_path. Returns chunk info ordered by chunk_index."""
+    preview_expr = "LEFT(content, 200) AS content_preview" if include_content else "'' AS content_preview"
     pool = await get_pool()
     async with pool.acquire() as conn:
         if namespace_id is not None:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT id::text AS chunk_id, chunk_index, source_type, source_path,
-                       LEFT(content, 200) AS content_preview, metadata
+                       {preview_expr}, content_hash, metadata
                 FROM chunks
                 WHERE source_path = $1 AND namespace_id = $2
                 ORDER BY chunk_index
@@ -1530,37 +1532,26 @@ async def get_chunks_by_source_path(
             )
         else:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT id::text AS chunk_id, chunk_index, source_type, source_path,
-                       LEFT(content, 200) AS content_preview, metadata
+                       {preview_expr}, content_hash, metadata
                 FROM chunks
                 WHERE source_path = $1
                 ORDER BY chunk_index
                 """,
                 source_path,
             )
-    results = []
-    for row in rows:
-        meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
-        results.append(
-            ChunkLookupResult(
-                chunk_id=row["chunk_id"],
-                chunk_index=row["chunk_index"],
-                source_path=row["source_path"],
-                source_type=row["source_type"],
-                content_preview=row["content_preview"] or "",
-                metadata=meta,
-            )
-        )
-    return results
+    return [_row_to_chunk_lookup(row, include_content=include_content) for row in rows]
 
 
 async def get_chunks_by_package_id(
     package_id: str,
     namespace_id: int | None = None,
     source_path: str | None = None,
+    include_content: bool = True,
 ) -> list[ChunkLookupResult]:
     """Lookup chunks by metadata->>'package_id' (and optional namespace_id / source_path)."""
+    preview_expr = "LEFT(content, 200) AS content_preview" if include_content else "'' AS content_preview"
     conditions = ["metadata->>'package_id' = $1"]
     params: list[Any] = [package_id]
     if namespace_id is not None:
@@ -1575,24 +1566,45 @@ async def get_chunks_by_package_id(
         rows = await conn.fetch(
             f"""
             SELECT id::text AS chunk_id, chunk_index, source_type, source_path,
-                   LEFT(content, 200) AS content_preview, metadata
+                   {preview_expr}, content_hash, metadata
             FROM chunks
             WHERE {where_clause}
             ORDER BY source_path, chunk_index
             """,
             *params,
         )
-    return [_row_to_chunk_lookup(row) for row in rows]
+    return [_row_to_chunk_lookup(row, include_content=include_content) for row in rows]
 
 
-def _row_to_chunk_lookup(row: Any) -> ChunkLookupResult:
+def _resolve_chunk_content_hash(row: Any, meta: dict[str, Any]) -> str | None:
+    """Resolve the document/chunk content_hash for readback verification.
+
+    Prefers ``metadata.section.doc_content_hash`` (the whole-document sha256 stamped at
+    ingest and returned by ``BookPackageIngestResponse.content_hashes`` / ``/v1/search`` /
+    ``/v1/fetch``), then ``metadata.content_hash``, then the ``chunks.content_hash`` column.
+    """
+    _, doc_hash = doc_fields_from_metadata(meta)
+    if isinstance(doc_hash, str) and doc_hash:
+        return doc_hash
+    meta_hash = meta.get("content_hash")
+    if isinstance(meta_hash, str) and meta_hash:
+        return meta_hash
+    row_hash = row.get("content_hash")
+    if isinstance(row_hash, str) and row_hash:
+        return row_hash
+    return None
+
+
+def _row_to_chunk_lookup(row: Any, *, include_content: bool = True) -> ChunkLookupResult:
     meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
+    preview = (row["content_preview"] or "") if include_content else ""
     return ChunkLookupResult(
         chunk_id=row["chunk_id"],
         chunk_index=row["chunk_index"],
         source_path=row["source_path"],
         source_type=row["source_type"],
-        content_preview=row["content_preview"] or "",
+        content_preview=preview,
+        content_hash=_resolve_chunk_content_hash(row, meta),
         metadata=meta,
     )
 

@@ -224,13 +224,14 @@ TrustTier = Literal["raw", "curated"]
 
 
 class ChunkLookupResult(BaseModel):
-    """Result of chunk lookup by source_path."""
+    """Result of chunk lookup by source_path or package_id."""
 
     chunk_id: str
     chunk_index: int
     source_path: str
     source_type: str
     content_preview: str = ""
+    content_hash: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

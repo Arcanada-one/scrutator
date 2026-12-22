@@ -676,6 +676,7 @@ async def get_chunks(
     source_path: str | None = None,
     namespace: str | None = None,
     package_id: str | None = None,
+    include_content: bool = True,
     ctx: TenantContext = Depends(require_tenant_context),
 ) -> list[ChunkLookupResult]:
     clean_source_path = source_path.strip() if source_path and source_path.strip() else None
@@ -692,9 +693,14 @@ async def get_chunks(
                 clean_package_id,
                 namespace_id=namespace_id,
                 source_path=clean_source_path,
+                include_content=include_content,
             )
         assert clean_source_path is not None
-        return await get_chunks_by_source_path(clean_source_path, namespace_id)
+        return await get_chunks_by_source_path(
+            clean_source_path,
+            namespace_id,
+            include_content=include_content,
+        )
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"Chunk lookup failed: {e}") from e
 

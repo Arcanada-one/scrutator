@@ -679,7 +679,65 @@ def test_chunks_endpoint_accepts_package_id_and_returns_list():
         assert len(data) == 1
         assert data[0]["chunk_id"] == CHUNK_1
         assert data[0]["metadata"]["package_id"] == "pkg-42"
-        mock_by_pkg.assert_awaited_once_with("pkg-42", namespace_id=5, source_path=None)
+        mock_by_pkg.assert_awaited_once_with(
+            "pkg-42",
+            namespace_id=5,
+            source_path=None,
+            include_content=True,
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_chunks_endpoint_include_content_false_forwards_flag_and_projects_content_hash():
+    from scrutator.auth.dependency import require_tenant_context
+    from scrutator.db.models import ChunkLookupResult
+
+    doc_hash = "sha256:" + "b" * 64
+    ctx = TenantContext(
+        principal_id="reader-1",
+        principal_type="service",
+        allowed_namespace_ids=frozenset({5}),
+        allowed_namespace_names=frozenset({"arcanada-books-kb"}),
+        scopes=frozenset({"kb:ltm.read"}),
+    )
+    mock_rows = [
+        ChunkLookupResult(
+            chunk_id=CHUNK_1,
+            chunk_index=0,
+            source_path="books/pkg-42/objects/obj-1",
+            source_type="book_object",
+            content_preview="",
+            content_hash=doc_hash,
+            metadata={"package_id": "pkg-42", "object_id": "obj-1", "section": {"doc_content_hash": doc_hash}},
+        )
+    ]
+    app.dependency_overrides[require_tenant_context] = lambda: ctx
+    try:
+        with (
+            patch("scrutator.health.resolve_namespace_selector", new_callable=AsyncMock, return_value=5),
+            patch(
+                "scrutator.health.get_chunks_by_package_id",
+                new_callable=AsyncMock,
+                return_value=mock_rows,
+            ) as mock_by_pkg,
+            TestClient(app) as client,
+        ):
+            r = client.get(
+                "/v1/chunks",
+                params={"namespace": "arcanada-books-kb", "package_id": "pkg-42", "include_content": "false"},
+            )
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert len(data) == 1
+        assert data[0]["content_hash"] == doc_hash
+        assert data[0]["content_preview"] == ""
+        mock_by_pkg.assert_awaited_once_with(
+            "pkg-42",
+            namespace_id=5,
+            source_path=None,
+            include_content=False,
+        )
     finally:
         app.dependency_overrides.clear()
 
