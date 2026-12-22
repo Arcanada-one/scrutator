@@ -1557,8 +1557,7 @@ async def get_chunks_by_source_path(
             *params,
         )
     return [
-        _row_to_chunk_lookup(row, include_content=include_content, include_metadata=include_metadata)
-        for row in rows
+        _row_to_chunk_lookup(row, include_content=include_content, include_metadata=include_metadata) for row in rows
     ]
 
 
@@ -1614,8 +1613,7 @@ async def get_chunks_by_package_id(
             *params,
         )
     return [
-        _row_to_chunk_lookup(row, include_content=include_content, include_metadata=include_metadata)
-        for row in rows
+        _row_to_chunk_lookup(row, include_content=include_content, include_metadata=include_metadata) for row in rows
     ]
 
 
