@@ -2,7 +2,7 @@
 
 > **One human life matters**
 
-**Scrutator** (Latin: *scrutator* — "one who thoroughly investigates, searches, gets to the essence") — the foundational Knowledge Retrieval & Meaning Engine for the [Arcanada Ecosystem](https://arcanada.ai/en/ecosystem/scrutator).
+**Scrutator** (Latin: *scrutator* — "one who thoroughly investigates, searches, gets to the essence") — the foundational Knowledge Retrieval & Meaning Engine for the services of [Arcanada, the Laboratory of Autonomous Systems and Technologies (LAST)](https://arcanada.ai/en/ecosystem/scrutator).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](pyproject.toml)
@@ -262,7 +262,7 @@ Documentation follows the [Diátaxis](https://diataxis.fr/) framework under [`do
 
 ## Project Status
 
-Scrutator 0.3.0 is live in production for the [Arcanada Ecosystem](https://arcanada.ai/en/ecosystem/scrutator) as a Tailscale-only service. The `main` branch deploys through GitHub Actions, verifying the reviewed SHA before running the transactional update and health check.
+Scrutator 0.3.0 is live in production in the [Arcanada Laboratory](https://arcanada.ai/en/ecosystem/scrutator) as a Tailscale-only service. The `main` branch deploys through GitHub Actions, verifying the reviewed SHA before running the transactional update and health check.
 
 **Roadmap:**
 - [x] Hybrid dense, sparse, and full-text retrieval with RRF and opt-in ColBERT reranking
@@ -272,9 +272,9 @@ Scrutator 0.3.0 is live in production for the [Arcanada Ecosystem](https://arcan
 - [x] Public product page on [arcanada.ai/en/ecosystem/scrutator](https://arcanada.ai/en/ecosystem/scrutator)
 - [ ] Automated embedding-service failover and autonomous freshness re-indexing
 
-## Part of the Arcanada Ecosystem
+## A project of the Arcanada Laboratory (LAST)
 
-Scrutator is the search foundation for the entire [Arcanada](https://arcanada.ai/en/ecosystem/scrutator) ecosystem. Without quality retrieval, no agent can effectively work with accumulated knowledge.
+Scrutator is the search foundation for all services of the [Arcanada Laboratory](https://arcanada.ai/en/ecosystem/scrutator). Without quality retrieval, no agent can effectively work with accumulated knowledge.
 
 ## License
 

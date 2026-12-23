@@ -2,7 +2,7 @@
 
 ## Overview
 
-Scrutator is the unified retrieval engine for the Arcanada ecosystem. It provides semantic search, full-text search, and hybrid ranking across all knowledge sources.
+Scrutator is the unified retrieval engine for the services of the Arcanada Laboratory (LAST). It provides semantic search, full-text search, and hybrid ranking across all knowledge sources.
 
 ## Architecture Diagram
 

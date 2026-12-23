@@ -34,9 +34,9 @@ Every artificial entity MUST be identifiable, traceable, auditable, and linked t
 
 ## What This Project Is
 
-**Scrutator** (Latin: *scrutator* — "one who thoroughly investigates") — the foundational Knowledge Retrieval & Meaning Engine for the [Arcanada Ecosystem](https://arcanada.ai/en/ecosystem/scrutator). Open source, MIT license.
+**Scrutator** (Latin: *scrutator* — "one who thoroughly investigates") — the foundational Knowledge Retrieval & Meaning Engine for the services of [Arcanada, the Laboratory of Autonomous Systems and Technologies (LAST)](https://arcanada.ai/en/ecosystem/scrutator). Open source, MIT license.
 
-Scrutator provides unified hybrid search, exact document fetch, hierarchical navigation, temporal long-term memory, and meaning extraction across ecosystem knowledge sources (wikis, project documentation, agent memories, and structured knowledge bases).
+Scrutator provides unified hybrid search, exact document fetch, hierarchical navigation, temporal long-term memory, and meaning extraction across the laboratory's knowledge sources (wikis, project documentation, agent memories, and structured knowledge bases).
 
 ## Tech Stack
 
@@ -220,7 +220,7 @@ break out of the consumer's data block. Do not weaken a gate to raise recall.
 - **CI:** GitHub Actions (`.github/workflows/ci.yml`) — ruff check + ruff format + pytest
 - **Recall gate:** `.github/workflows/recall-regression.yml` — per-class recall@5 regression check against live Scrutator (see below)
 - **Deploy:** `.github/workflows/deploy.yml` runs the reviewed main SHA on the Arcana-KB runner through `deploy/scrutator-deploy-transaction.sh`.
-- **Template:** the ecosystem Python/FastAPI CI convention.
+- **Template:** the laboratory's Python/FastAPI CI convention.
 - **Post-deploy:** health check (`curl -fsS http://localhost:8310/health`), Ops Bot notification on failure
 - **Convention:** See the workspace root `AGENTS.md` § CI/CD Convention.
 
@@ -262,4 +262,4 @@ uvicorn scrutator.main:app --host 0.0.0.0 --port 8310
 ## Post-merge cleanup
 After a merge to `main` and its deploy, delete the merged branch, local worktrees and clones, build outputs, and unused CI artifacts.
 Never delete unmerged work; finish it into `main`.
-See [the ecosystem mandate](https://github.com/Arcanada-one/arcanada-workspace/blob/main/documentation/mandates/post-merge-cleanup-mandate.md).
+See [the laboratory mandate](https://github.com/Arcanada-one/arcanada-workspace/blob/main/documentation/mandates/post-merge-cleanup-mandate.md).
