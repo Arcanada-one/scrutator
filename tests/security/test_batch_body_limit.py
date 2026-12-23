@@ -124,3 +124,20 @@ def test_normal_sized_body_is_replayed_for_fastapi_parsing():
 
     assert response.status_code == 200
     assert response.json()["results"][0]["source_path"] == "normal.md"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/index/evidence-exact",
+        "/v1/index/batch",
+        "/v1/index/capability-projection",
+        "/v1/project/index",
+        "/v1/book-package/ingest",
+    ],
+)
+def test_trailing_newline_path_cannot_skip_the_body_limit(path):
+    """GHSA-r9ph-x68w-rx5r: the limits compare the exact path, so the router must not accept a variant of it."""
+    response = TestClient(app).post(f"{path}%0A", content=b"{}", headers={"content-type": "application/json"})
+
+    assert response.status_code == 404

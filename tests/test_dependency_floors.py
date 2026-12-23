@@ -19,6 +19,8 @@ SYNC_LOCK = ROOT / "deploy" / "requirements-muneral-kb-sync.txt"
 
 # Floors this change raises; a regression below these values fails the suite.
 RUNTIME_FLOORS = {
+    # GHSA-r9ph-x68w-rx5r: older routers accept "/path%0A", which skips the exact-path body limits.
+    "starlette": "1.11.2",
     "tenacity": "9.2.1",
 }
 DEV_FLOORS = {
