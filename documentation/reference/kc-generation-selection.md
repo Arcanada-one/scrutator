@@ -55,3 +55,4 @@ lock; staging takes only the generation (share) and member (update) rows.
 * Entity graph / LTM views are refused (`UNSUPPORTED_PRIVATE_OPERATION`) until a version-bound reconstruction exists.
 * Tests need a disposable PostgreSQL with pgvector: `tests/kc_generations/run_with_temp_pg.sh` (see its header). Without
   `KC_TEST_PG_ADMIN_DSN` they skip and are **not measured**.
+  Not since D168: do not run that script; no database server is started for tests.

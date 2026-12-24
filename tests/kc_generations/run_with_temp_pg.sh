@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# NOT SINCE D168: do not run this. No database server is started for tests; these tests are NOT_MEASURED.
 # Start a DISPOSABLE PostgreSQL cluster (owned synthetic data only), run the KB-CONS-01-N native tests,
 # stop the cluster and remove its data directory. Needs PostgreSQL server binaries WITH the pgvector
 # extension: point KC_PG_BIN at their bin directory (a relocatable tree works).
