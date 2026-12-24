@@ -343,18 +343,11 @@ async def embed_sparse(texts: list[str]) -> list[dict[str, float]]:
     return embeddings
 
 
-@_with_dense_sparse_retry
-async def _embed_dense_sparse_page(texts: list[str]) -> tuple[list[list[float]], list[dict[str, float]]]:
-    client = await get_client()
-    response = await client.post(
-        f"{settings.embedding_api_url}/v1/embeddings/dense-sparse",
-        json={"input": texts},
-        timeout=settings.embedding_dense_sparse_timeout,
-    )
+def _dense_sparse_vectors(response: httpx.Response, count: int) -> tuple[list[list[float]], list[dict[str, float]]]:
     if response.status_code != 200:
         raise EmbeddingError(f"Dense-sparse Embedding API returned status {response.status_code}")
 
-    data = _response_data(response, len(texts))
+    data = _response_data(response, count)
     dense = [item.get("dense") for item in data]
     if not all(
         isinstance(vector, list)
@@ -372,6 +365,26 @@ async def _embed_dense_sparse_page(texts: list[str]) -> tuple[list[list[float]],
     ):
         raise EmbeddingError("Embedding API returned invalid sparse embeddings")
     return dense, sparse
+
+
+@_with_dense_sparse_retry
+async def _embed_dense_sparse_page(texts: list[str]) -> tuple[list[list[float]], list[dict[str, float]]]:
+    client = await get_client()
+    response = await client.post(
+        f"{settings.embedding_api_url}/v1/embeddings/dense-sparse",
+        json={"input": texts},
+        timeout=settings.embedding_dense_sparse_timeout,
+    )
+    return _dense_sparse_vectors(response, len(texts))
+
+
+@_with_retry
+async def embed_query_dense_sparse(text: str) -> tuple[list[float], dict[str, float]]:
+    """Dense and sparse vectors of one search query in one call, with the interactive timeout."""
+    client = await get_client()
+    response = await client.post(f"{settings.embedding_api_url}/v1/embeddings/dense-sparse", json={"input": [text]})
+    dense, sparse = _dense_sparse_vectors(response, 1)
+    return dense[0], sparse[0]
 
 
 async def embed_dense_sparse(texts: list[str]) -> tuple[list[list[float]], list[dict[str, float]]]:

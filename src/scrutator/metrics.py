@@ -33,6 +33,7 @@ class MetricsRegistry:
         self._graph_traverse_requests: dict[str, int] = defaultdict(int)
         self._embed_cache_hits: int = 0
         self._embed_cache_misses: int = 0
+        self._query_pair_fallbacks: int = 0
 
     def observe_stage_ms(self, stage: str, duration_ms: float) -> None:
         seconds = max(0.0, float(duration_ms)) / 1000.0
@@ -69,6 +70,10 @@ class MetricsRegistry:
     def inc_embed_cache_miss(self) -> None:
         with self._lock:
             self._embed_cache_misses += 1
+
+    def inc_query_pair_fallback(self) -> None:
+        with self._lock:
+            self._query_pair_fallbacks += 1
 
     def render(
         self,
@@ -132,6 +137,9 @@ class MetricsRegistry:
             lines.append("# HELP scrutator_embed_cache_misses_total Total query embedding cache misses.")
             lines.append("# TYPE scrutator_embed_cache_misses_total counter")
             lines.append(f"scrutator_embed_cache_misses_total {self._embed_cache_misses}")
+            lines.append("# HELP scrutator_query_pair_fallback_total Queries without the one-call vector pair.")
+            lines.append("# TYPE scrutator_query_pair_fallback_total counter")
+            lines.append(f"scrutator_query_pair_fallback_total {self._query_pair_fallbacks}")
 
         # DB & corpus gauges (live, fail-soft)
         if db_pool_size is not None:

@@ -791,6 +791,7 @@ class TestSearcherCitationAndRerank:
             patch("scrutator.search.searcher.settings") as mock_settings,
         ):
             mock_settings.rerank_enabled = False
+            mock_settings.embedding_dense_sparse_enabled = False
             mock_embed.return_value = [0.1] * 1024
             mock_search.return_value = mock_results
 
@@ -817,6 +818,7 @@ class TestSearcherCitationAndRerank:
             patch("scrutator.search.searcher.settings") as mock_settings,
         ):
             mock_settings.rerank_enabled = False
+            mock_settings.embedding_dense_sparse_enabled = False
             mock_embed.return_value = [0.1] * 1024
             mock_search.return_value = mock_results
 
@@ -843,6 +845,7 @@ class TestSearcherCitationAndRerank:
             patch("scrutator.search.reranker.rerank", new_callable=AsyncMock) as mock_rerank,
         ):
             mock_settings.rerank_enabled = False
+            mock_settings.embedding_dense_sparse_enabled = False
             mock_embed.return_value = [0.1] * 1024
             mock_search.return_value = [self._mock_result()]
 
@@ -874,6 +877,7 @@ class TestSearcherCitationAndRerank:
             patch("scrutator.search.searcher.rerank", new_callable=AsyncMock) as mock_rerank,
         ):
             mock_settings.rerank_enabled = True
+            mock_settings.embedding_dense_sparse_enabled = False
             mock_settings.rerank_pool_multiplier = 4
             mock_embed.return_value = [0.1] * 1024
             mock_search.return_value = [self._mock_result("A", 0.03)]
@@ -897,6 +901,7 @@ class TestSearcherCitationAndRerank:
             patch("scrutator.search.searcher.rerank", new_callable=AsyncMock) as mock_rerank,
         ):
             mock_settings.rerank_enabled = True
+            mock_settings.embedding_dense_sparse_enabled = False
             mock_settings.rerank_pool_multiplier = 4
             mock_embed.return_value = [0.1] * 1024
             mock_search.return_value = []

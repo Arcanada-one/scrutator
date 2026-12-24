@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Literal
+
+import httpx
+from tenacity import RetryError
 
 from scrutator.chunker.tokenizer import token_count
 from scrutator.config import settings
@@ -21,6 +25,8 @@ from scrutator.db.models import (
 from scrutator.db.repository import fetch_chunks_by_ids, hybrid_search, traverse_graph
 from scrutator.metrics import metrics
 from scrutator.search.embedder import (
+    EmbeddingError,
+    embed_query_dense_sparse,
     embed_single,
     embed_sparse,
     get_cached_query_embedding,
@@ -28,6 +34,8 @@ from scrutator.search.embedder import (
 )
 from scrutator.search.ingest_safety import source_trust_tier
 from scrutator.search.reranker import rerank
+
+logger = logging.getLogger(__name__)
 
 
 def _apply_ingest_safety(results: list[SearchResult]) -> None:
@@ -131,16 +139,33 @@ async def search(
         metrics.inc_embed_cache_hit()
     else:
         metrics.inc_embed_cache_miss()
-        query_embedding = await embed_single(query)
+        query_embedding = None
         query_sparse = None
         sparse_ok = False
-        if use_sparse:
+        ask_sparse = use_sparse
+        if use_sparse and settings.embedding_dense_sparse_enabled:
             try:
-                sparse_results = await embed_sparse([query])
-                query_sparse = sparse_results[0] if sparse_results else None
-                sparse_ok = query_sparse is not None
-            except Exception:
-                query_sparse = None  # Fallback to 2-way RRF if sparse fails
+                query_embedding, query_sparse = await embed_query_dense_sparse(query)
+                sparse_ok = True
+            except EmbeddingError as error:  # an answer, but not a usable one: ask for each vector on its own
+                logger.warning("query dense-sparse fallback, both vectors on their own: %s", error)
+                metrics.inc_query_pair_fallback()
+            except RetryError as error:  # no answer from the pair route
+                cause = error.last_attempt.exception()
+                if isinstance(cause, httpx.ReadTimeout):
+                    raise
+                logger.warning("query dense-sparse fallback, dense only: %s", type(cause).__name__)
+                metrics.inc_query_pair_fallback()
+                ask_sparse = False
+        if query_embedding is None:
+            query_embedding = await embed_single(query)
+            if ask_sparse:
+                try:
+                    sparse_results = await embed_sparse([query])
+                    query_sparse = sparse_results[0] if sparse_results else None
+                    sparse_ok = query_sparse is not None
+                except Exception:
+                    query_sparse = None  # Fallback to 2-way RRF if sparse fails
         put_cached_query_embedding(
             query,
             query_embedding,

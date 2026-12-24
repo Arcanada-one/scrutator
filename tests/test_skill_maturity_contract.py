@@ -403,6 +403,7 @@ class TestSearchForwardingMaturity:
             patch("scrutator.search.searcher.settings") as mock_settings,
         ):
             mock_settings.rerank_enabled = False
+            mock_settings.embedding_dense_sparse_enabled = False
             mock_embed.return_value = [0.1] * 1024
             mock_search.return_value = []
 
@@ -422,6 +423,7 @@ class TestSearchForwardingMaturity:
             patch("scrutator.search.searcher.settings") as mock_settings,
         ):
             mock_settings.rerank_enabled = False
+            mock_settings.embedding_dense_sparse_enabled = False
             mock_embed.return_value = [0.1] * 1024
             mock_sparse.return_value = [{"tok": 0.5}]
             mock_search.return_value = []
@@ -442,6 +444,7 @@ class TestSearchForwardingMaturity:
             patch("scrutator.search.searcher.settings") as mock_settings,
         ):
             mock_settings.rerank_enabled = True
+            mock_settings.embedding_dense_sparse_enabled = False
             mock_settings.rerank_pool_multiplier = 4
             mock_embed.return_value = [0.1] * 1024
             mock_search.return_value = []
@@ -881,6 +884,7 @@ class TestTwoWayForwardingNoSparse:
             patch("scrutator.search.searcher.settings") as mock_settings,
         ):
             mock_settings.rerank_enabled = False
+            mock_settings.embedding_dense_sparse_enabled = False
             mock_embed.return_value = [0.1] * 1024
             # No sparse vector — embed_sparse returns empty list
             mock_sparse.return_value = []
