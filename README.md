@@ -276,6 +276,8 @@ Scrutator 0.3.0 is live in production in the [Arcanada Laboratory](https://arcan
 
 Scrutator is the search foundation for all services of the [Arcanada Laboratory](https://arcanada.ai/en/ecosystem/scrutator). Without quality retrieval, no agent can effectively work with accumulated knowledge.
 
+Laboratory website: <https://arcanada.ai/en/>. Contact: mail@arcanada.ai.
+
 ## License
 
 [MIT](LICENSE)
