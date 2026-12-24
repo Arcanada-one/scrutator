@@ -10,16 +10,43 @@ on:
 
 jobs:
   network-exposure:
-    uses: Arcanada-one/datarim/.github/workflows/network-exposure-lint.yml@2ef3dc606919c1b82c5fb440b49519f7f2a1e293
-    with:
-      compose_paths: docker-compose.yml
-      datarim_ref: 2ef3dc606919c1b82c5fb440b49519f7f2a1e293
-      runner_labels: '["ubuntu-latest"]'
+    # Same steps as Datarim network-exposure-lint.yml at this ref, written here because the deploy-gate
+    # runner group admits only jobs defined in this file, not jobs of a reusable workflow.
+    runs-on: [deploy-gate]
+    steps:
+      - name: Check out reviewed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the Datarim linter
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Arcanada-one/datarim
+          ref: 2ef3dc606919c1b82c5fb440b49519f7f2a1e293
+          path: .datarim
+          persist-credentials: false
+
+      - name: Install yq
+        run: |
+          set -euo pipefail
+          yq_dir="${RUNNER_TEMP}/datarim-bin"
+          mkdir -p "$yq_dir"
+          wget -qO "${yq_dir}/yq" \
+            https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64
+          printf '%s  %s\n' \
+            'a2c097180dd884a8d50c956ee16a9cec070f30a7947cf4ebf87d5f36213e9ed7' \
+            "${yq_dir}/yq" | sha256sum --check --strict
+          chmod 0755 "${yq_dir}/yq"
+          printf '%s\n' "$yq_dir" >>"$GITHUB_PATH"
+
+      - name: Run lint
+        run: ./.datarim/dev-tools/network-exposure-check.sh --compose docker-compose.yml
 
   verify-exact-target:
-    # Public repo pre-deploy gate runs on ubuntu-latest (native Docker + Compose for
-    # SCRUTATOR_REQUIRE_DOCKER_SEMANTIC_TEST=1; approved per DEUS-Arcana #16977 / DEVIL-Arcana #16983).
-    runs-on: ubuntu-latest
+    # D193: our own runner. The deploy-gate lane has no Docker, so the two real-Compose tests are skipped
+    # there and counted NOT_MEASURED until a runner with a disposable Docker exists.
+    runs-on: [deploy-gate]
     steps:
       - name: Check out reviewed source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,10 +73,12 @@ jobs:
       - name: Security scan
         run: bandit -ll -ii -r src/scrutator/search/navigator.py src/scrutator/search/searcher.py src/scrutator/health.py tools/backfill_sections.py
 
-      - name: Test exact target including real Docker deploy semantics
+      - name: Real Docker deploy semantics are NOT_MEASURED on this lane
+        run: echo '::warning::NOT_MEASURED - 2 real Docker Compose tests in tests/security/test_deploy_transaction.py are skipped (no Docker on this runner)'
+
+      - name: Test exact target
         env:
           PYTHONPATH: src
-          SCRUTATOR_REQUIRE_DOCKER_SEMANTIC_TEST: "1"
         run: pytest tests/ -v
 
   deploy:

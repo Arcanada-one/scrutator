@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import textwrap
 import uuid
@@ -828,10 +829,15 @@ def test_outcome_write_failure_is_reported_as_cleanup_failure(fake_host: dict[st
 
 
 def require_docker() -> None:
-    if subprocess.run(["docker", "info"], capture_output=True, check=False).returncode != 0:
-        if os.environ.get("SCRUTATOR_REQUIRE_DOCKER_SEMANTIC_TEST") == "1":
-            pytest.fail("Docker semantic test is mandatory in the deploy verification job")
-        pytest.skip("Docker daemon unavailable")
+    docker = shutil.which("docker")
+    if docker and all(
+        subprocess.run([docker, *args], capture_output=True, check=False).returncode == 0
+        for args in (["info"], ["compose", "version"])
+    ):
+        return
+    if os.environ.get("SCRUTATOR_REQUIRE_DOCKER_SEMANTIC_TEST") == "1":
+        pytest.fail("Docker semantic test is mandatory in the deploy verification job")
+    pytest.skip("Docker daemon or compose plugin unavailable")
 
 
 def test_real_compose_override_build_tags_exact_candidate_not_stale_default(tmp_path: Path) -> None:
@@ -863,6 +869,7 @@ def test_real_compose_override_build_tags_exact_candidate_not_stale_default(tmp_
 
 
 def test_real_compose_rollback_uses_live_project_identity_and_relative_paths(tmp_path: Path) -> None:
+    require_docker()  # before `docker compose config`: a runner may have docker without the compose plugin
     suffix = uuid.uuid4().hex
     project = tmp_path / f"scrutator-{suffix}"
     checkpoint = tmp_path / "deploy-state" / "checkpoint"
@@ -907,7 +914,6 @@ def test_real_compose_rollback_uses_live_project_identity_and_relative_paths(tmp
         assert config["name"] == project_name
         assert config["services"]["scrutator"]["volumes"][0]["source"] == str(data)
         assert "$PROJECT_MARKER" in config["services"]["scrutator"]["command"][-1]
-        require_docker()
         subprocess.run([*command, "up", "-d", "--no-build", "scrutator"], check=True)
         container_id = subprocess.check_output([*command, "ps", "-q", "scrutator"], text=True).strip()
         labels = json.loads(
@@ -970,18 +976,20 @@ def test_deploy_workflow_uses_trusted_semantic_gate_and_restricted_runner_group(
     uses = re.findall(r"^\s*uses:\s*\S+@([^\s#]+)", workflow, flags=re.MULTILINE)
     assert uses
     assert all(re.fullmatch(r"[0-9a-f]{40}", revision) for revision in uses)
-    # Public repo pre-deploy gates run on ubuntu-latest (native Docker + Compose;
-    # approved per DEUS-Arcana #16977 / DEVIL-Arcana #16983) while keeping deploy on arcana-prd-host.
-    assert "runs-on: ubuntu-latest" in workflow
+    # D193: pre-deploy gates run on our deploy-gate lane, the deploy stays on arcana-prd-host.
+    assert "runs-on: [deploy-gate]" in workflow
+    assert "ubuntu-latest" not in workflow
     assert not re.search(r"runs-on:.*ci-general", workflow)
-    assert "uses: Arcanada-one/datarim/.github/workflows/network-exposure-lint.yml@" in workflow
-    assert "runner_labels: '[\"ubuntu-latest\"]'" in workflow
+    lint_job = workflow[workflow.index("  network-exposure:") : workflow.index("  verify-exact-target:")]
+    assert "runs-on: [deploy-gate]" in lint_job
+    assert "network-exposure-check.sh --compose docker-compose.yml" in lint_job
     assert "ubuntu-24.04" not in workflow
     assert "ruff check src/ tests/" in workflow
     assert "ruff format --check src/ tests/" in workflow
     assert "bandit -ll -ii" in workflow
     assert "pytest tests/ -v" in workflow
-    assert 'SCRUTATOR_REQUIRE_DOCKER_SEMANTIC_TEST: "1"' in workflow
+    assert "SCRUTATOR_REQUIRE_DOCKER_SEMANTIC_TEST" not in workflow
+    assert "NOT_MEASURED - 2 real Docker Compose tests" in workflow
     assert "workflow_dispatch:" in workflow
     deploy_job = workflow[workflow.index("  deploy:") :]
     assert "needs: [network-exposure, verify-exact-target]" in deploy_job
