@@ -21,6 +21,7 @@ os.environ.setdefault("SCRUTATOR_ACCESS_LOG_DIR", "")
 from scrutator.auth import verifier as _verifier  # noqa: E402
 from scrutator.auth.dependency import require_tenant_context  # noqa: E402
 from scrutator.auth.models import TenantContext  # noqa: E402
+from tests.database_gate import DatabaseGate  # noqa: E402
 
 # ── SRCH-0038: fetch-endpoint test helper ────────────────────────────
 #
@@ -124,3 +125,7 @@ def _isolated_query_embed_cache():
     clear_query_embed_cache()
     yield
     clear_query_embed_cache()
+
+
+def pytest_configure(config):
+    config.pluginmanager.register(DatabaseGate(), "database-gate")
