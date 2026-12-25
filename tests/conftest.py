@@ -25,6 +25,15 @@ from scrutator.auth.dependency import require_tenant_context  # noqa: E402
 from scrutator.auth.models import TenantContext  # noqa: E402
 from tests.database_gate import DatabaseGate  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _no_remembered_vectors():
+    """Vectors remembered by one test would answer the same text in the next one."""
+    from scrutator.search import embedder
+
+    getattr(embedder, "clear_document_vectors", lambda: None)()
+
+
 # ── SRCH-0038: fetch-endpoint test helper ────────────────────────────
 #
 # The whole suite is mock-based (no live Postgres); `build_indexed_doc` reproduces what the

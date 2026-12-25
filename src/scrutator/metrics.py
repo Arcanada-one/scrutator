@@ -36,6 +36,8 @@ class MetricsRegistry:
         self._query_pair_fallbacks: int = 0
         self._embed_inputs_cut: int = 0
         self._embed_inputs_cut_unknown: int = 0
+        self._embed_memory_texts: int = 0
+        self._embed_memory_embedded: int = 0
 
     def observe_stage_ms(self, stage: str, duration_ms: float) -> None:
         seconds = max(0.0, float(duration_ms)) / 1000.0
@@ -69,6 +71,11 @@ class MetricsRegistry:
         with self._lock:
             self._embed_inputs_cut += int(cut)
             self._embed_inputs_cut_unknown += int(unknown)
+
+    def inc_embed_memory(self, remembered: int = 0, embedded: int = 0) -> None:
+        with self._lock:
+            self._embed_memory_texts += int(remembered)
+            self._embed_memory_embedded += int(embedded)
 
     def inc_embed_cache_hit(self) -> None:
         with self._lock:
@@ -153,6 +160,12 @@ class MetricsRegistry:
             lines.append("# HELP scrutator_embedding_inputs_cut_unknown_total Texts for which the service did not say.")
             lines.append("# TYPE scrutator_embedding_inputs_cut_unknown_total counter")
             lines.append(f"scrutator_embedding_inputs_cut_unknown_total {self._embed_inputs_cut_unknown}")
+            lines.append("# HELP scrutator_embed_memory_texts_total Ingest texts answered from the vector memory.")
+            lines.append("# TYPE scrutator_embed_memory_texts_total counter")
+            lines.append(f"scrutator_embed_memory_texts_total {self._embed_memory_texts}")
+            lines.append("# HELP scrutator_embed_memory_embedded_total Ingest texts sent to the embedding service.")
+            lines.append("# TYPE scrutator_embed_memory_embedded_total counter")
+            lines.append(f"scrutator_embed_memory_embedded_total {self._embed_memory_embedded}")
 
         # DB & corpus gauges (live, fail-soft)
         if db_pool_size is not None:

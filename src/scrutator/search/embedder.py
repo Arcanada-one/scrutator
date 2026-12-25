@@ -12,6 +12,7 @@ import logging
 import math
 import threading
 import time
+from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -164,6 +165,59 @@ def clear_query_embed_cache() -> None:
     _query_embed_cache.clear()
 
 
+# ── Bounded memory of embedded documents ───
+
+
+class DocumentVectorMemory:
+    """Vectors of ingested texts, for one process. Oldest out first; used from the event loop only."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        # key -> (expires_at, dense, sparse, truncated); truncated None: the service did not say.
+        self._store: OrderedDict[bytes, tuple[float, array, dict[str, float], bool | None]] = OrderedDict()
+
+    @staticmethod
+    def enabled() -> bool:
+        return settings.dense_sparse_memory_max_texts > 0 and settings.dense_sparse_memory_ttl_s > 0
+
+    @staticmethod
+    def key(text: str) -> bytes:
+        """The text and everything this service knows that decides its vectors."""
+        parts = (settings.embedding_api_url, "dense-sparse", settings.embedding_model_id, str(_DENSE_DIMENSIONS), text)
+        return hashlib.sha256("\0".join(parts).encode("utf-8", "surrogatepass")).digest()
+
+    def get(self, key: bytes) -> tuple[list[float], dict[str, float], bool | None] | None:
+        entry = self._store.get(key)
+        if entry is None or self._clock() >= entry[0]:
+            return None
+        return entry[1].tolist(), dict(entry[2]), entry[3]
+
+    def put(self, key: bytes, dense: list[float], sparse: dict[str, float], truncated: bool | None) -> None:
+        now = self._clock()
+        self._store.pop(key, None)
+        self._store[key] = (now + settings.dense_sparse_memory_ttl_s, array("d", dense), dict(sparse), truncated)
+        while self._store and (
+            len(self._store) > settings.dense_sparse_memory_max_texts or next(iter(self._store.values()))[0] <= now
+        ):
+            self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        self._store.clear()
+
+    def __len__(self) -> int:
+        return len(self._store)
+
+
+_document_vectors = DocumentVectorMemory()
+# Set around one page of a bulk call: receives what the service said about each text of that page.
+_page_truncated: ContextVar[list[bool | None] | None] = ContextVar("scrutator_page_truncated", default=None)
+
+
+def clear_document_vectors() -> None:
+    """Forget the remembered document vectors."""
+    _document_vectors.clear()
+
+
 # ── Ingest embedding concurrency throttle (SRCH-EMBED-LATENCY-01) ───
 
 _ingest_embed_semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]] = (
@@ -296,6 +350,9 @@ def _note_cuts(data: list[dict]) -> None:
     cut = sum(1 for item in data if item.get("truncated") is True)
     unknown = sum(1 for item in data if not isinstance(item.get("truncated"), bool))
     metrics.inc_embed_inputs(cut=cut, unknown=unknown)
+    said = _page_truncated.get()
+    if said is not None:
+        said.extend(flag if isinstance(flag := item.get("truncated"), bool) else None for item in data)
     if cut:
         logger.warning("Embedding: the service cut %d of %d texts", cut, len(data))
     tally = _cut_tally.get()
@@ -430,24 +487,78 @@ async def embed_query_dense_sparse(text: str) -> tuple[list[float], dict[str, fl
 
 
 async def embed_dense_sparse(texts: list[str]) -> tuple[list[list[float]], list[dict[str, float]]]:
-    """Get ordered paired vectors with bounded page-level parallelism."""
-    pages = [
-        texts[offset : offset + _EMBEDDING_API_MAX_BATCH_SIZE]
-        for offset in range(0, len(texts), _EMBEDDING_API_MAX_BATCH_SIZE)
-    ]
+    """Get ordered paired vectors with bounded page-level parallelism.
+
+    A text embedded within the time limit is answered from memory. Each page is remembered as soon as it is answered
+    and checked, so a call that fails later, or whose caller has gone, leaves its finished pages behind.
+    """
+    memory = _document_vectors
+    remember = memory.enabled()
+    # What is asked of the service is named by its key; with the memory off, by its position (nothing is merged).
+    keys: list = [memory.key(text) for text in texts] if remember else list(range(len(texts)))
+    known: dict = {}
+    missing: dict = {}
+    for key, text in zip(keys, texts, strict=True):
+        if key in known or key in missing:
+            continue
+        hit = memory.get(key) if remember else None
+        if hit is None:
+            missing[key] = text
+        else:
+            known[key] = hit
+    from_memory = sum(1 for key in keys if key in known)
+    asked_keys = list(missing)
     semaphore = asyncio.Semaphore(_DENSE_SPARSE_PAGE_CONCURRENCY)
 
-    async def embed_page(page: list[str]) -> tuple[list[list[float]], list[dict[str, float]]]:
+    async def embed_page(page_keys: list) -> None:
+        said: list[bool | None] = []
         async with semaphore:
-            return await _embed_dense_sparse_page(page)
+            token = _page_truncated.set(said)
+            try:
+                dense, sparse = await _embed_dense_sparse_page([missing[key] for key in page_keys])
+            finally:
+                _page_truncated.reset(token)
+        # Without one statement per text the cut tally of a later call could not be told: not remembered.
+        told = len(said) == len(page_keys)
+        for number, key in enumerate(page_keys):
+            truncated = said[number] if told else None
+            known[key] = (dense[number], sparse[number], truncated)
+            if remember and told:
+                memory.put(key, dense[number], sparse[number], truncated)
 
-    page_results = await asyncio.gather(*(embed_page(page) for page in pages))
-    dense: list[list[float]] = []
-    sparse: list[dict[str, float]] = []
-    for page_dense, page_sparse in page_results:
-        dense.extend(page_dense)
-        sparse.extend(page_sparse)
-    return dense, sparse
+    await asyncio.gather(
+        *(
+            embed_page(asked_keys[offset : offset + _EMBEDDING_API_MAX_BATCH_SIZE])
+            for offset in range(0, len(asked_keys), _EMBEDDING_API_MAX_BATCH_SIZE)
+        )
+    )
+
+    tally = _cut_tally.get()
+    dense_out: list[list[float]] = []
+    sparse_out: list[dict[str, float]] = []
+    sent: set = set()
+    for key in keys:
+        dense, sparse, truncated = known[key]
+        if key in missing and key not in sent:
+            sent.add(key)  # the service's answer has been counted already
+        else:
+            dense, sparse = list(dense), dict(sparse)
+            if tally is not None:
+                tally.cut += truncated is True
+                tally.unknown += truncated is None
+        dense_out.append(dense)
+        sparse_out.append(sparse)
+
+    metrics.inc_embed_memory(remembered=from_memory, embedded=len(asked_keys))
+    # WARNING when memory answered: the process configures no handler that would print INFO.
+    logger.log(
+        logging.WARNING if from_memory else logging.INFO,
+        "Embedding: %d texts asked, %d from memory, %d embedded",
+        len(texts),
+        from_memory,
+        len(asked_keys),
+    )
+    return dense_out, sparse_out
 
 
 async def embed_single(text: str) -> list[float]:

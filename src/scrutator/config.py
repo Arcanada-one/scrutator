@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     # SRCH-EMBED-LATENCY-01: bound concurrent bulk ingest embedding calls so background
     # ingestion does not starve interactive /v1/search embedding requests on CPU embedding-api.
     ingest_embed_concurrency: int = Field(default=1, ge=1)
+    # Vectors of texts that ingest has embedded, kept in this process so that a request sent again is not embedded
+    # again. Oldest out first. 0 texts or 0 seconds switches it off.
+    dense_sparse_memory_max_texts: int = Field(default=1000, ge=0)
+    dense_sparse_memory_ttl_s: float = Field(default=1800.0, ge=0.0)
     # SRCH-EMBED-LATENCY-01: omit embed_cache_hit from /v1/search wire JSON by default until
     # strict downstream output schemas (Custodium additionalProperties=false) admit the field.
     telemetry_include_cache_hit: bool = False
