@@ -106,6 +106,13 @@ class MuneralSource:
         }
         return {**aggregate, **related}
 
+    async def existing_task_ids(self, task_ids: list[str]) -> set[str]:
+        """Those of these UUIDs that are the id of a task."""
+        conn = await self._get_connection()
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            rows = await conn.fetch("SELECT id FROM tasks WHERE id = ANY($1::uuid[])", task_ids)
+        return {str(row["id"]) for row in rows}
+
     async def list_all_task_ids(self) -> list[str]:
         conn = await self._get_connection()
         async with conn.transaction(isolation="repeatable_read", readonly=True):

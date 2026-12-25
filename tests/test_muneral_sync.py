@@ -3,16 +3,19 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import uuid
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from tools.muneral_sync.cli import (
     FULL_BACKFILL_GO,
     RunMode,
+    _run,
     execute,
     main,
     parse_args,
@@ -25,7 +28,9 @@ from tools.muneral_sync.secretscan import (
     VERDICT_CLEAN,
     VERDICT_CRITICAL,
     VERDICT_INFO,
+    Finding,
     ScanError,
+    ScanResult,
     scan_serialized,
     scan_text,
 )
@@ -496,7 +501,7 @@ async def test_dry_run_never_posts_and_reports_counts_hashes_only(aggregate, tmp
 
 
 @pytest.mark.asyncio
-async def test_incremental_cursor_advances_only_after_whole_batch_success(aggregate, tmp_path):
+async def test_incremental_cursor_keeps_every_finished_task_when_a_later_one_fails(aggregate, tmp_path):
     cursor = tmp_path / "cursor.json"
     args = parse_args(["--incremental", "--cursor-file", str(cursor), "--dsn-credential", str(tmp_path / "dsn")])
     source = AsyncMock()
@@ -510,7 +515,7 @@ async def test_incremental_cursor_advances_only_after_whole_batch_success(aggreg
     client.ingest.side_effect = [{"entities_upserted": 2, "edges_upserted": 1}, RuntimeError("network")]
     with pytest.raises(RuntimeError):
         await execute(args, source=source, client=client)
-    assert not cursor.exists()
+    assert read_cursor(cursor) == {"task-1": 2}
     client.ingest.side_effect = [{"entities_upserted": 2, "edges_upserted": 1}] * 2
     await execute(args, source=source, client=client)
     assert read_cursor(cursor) == {"task-1": 2, "task-2": 9}
@@ -699,7 +704,7 @@ async def test_scanner_operational_failure_still_aborts_the_batch_and_names_the_
     with pytest.raises(ScanError) as caught:
         await execute(args, source=source, client=client)
     assert caught.value.__notes__ == ["muneral-kb-sync: while syncing Muneral task task-2"]
-    assert not cursor.exists()
+    assert read_cursor(cursor) == {"task-1": 2}
 
 
 @pytest.mark.asyncio
@@ -762,16 +767,347 @@ def test_max_tasks_must_be_positive():
     assert parse_args(["--incremental", "--timer", "--max-tasks", "200"]).max_tasks == 200
 
 
-def test_main_exits_non_zero_only_when_something_was_blocked(capsys):
+def test_main_does_not_fail_a_run_for_a_refused_task(capsys):
     clean = {**_report_stub(), "blocked": []}
     blocked = {**_report_stub(), "blocked": [{"task_id": "task-2", "revision": 9, "findings": []}]}
     with patch("tools.muneral_sync.cli._run", new=AsyncMock(return_value=clean)):
         assert main(["--incremental"]) == 0
     with patch("tools.muneral_sync.cli._run", new=AsyncMock(return_value=blocked)):
-        assert main(["--incremental"]) == 1
+        assert main(["--incremental"]) == 0
     printed = capsys.readouterr().out.strip().splitlines()
     assert json.loads(printed[-1])["blocked"][0]["task_id"] == "task-2"
 
 
 def _report_stub() -> dict:
     return {"mode": "incremental", "dry_run": False, "tasks": 0, "hashes": []}
+
+
+def _three_tasks(aggregate, tmp_path, *extra):
+    cursor = tmp_path / "cursor.json"
+    args = parse_args(
+        ["--incremental", "--cursor-file", str(cursor), "--dsn-credential", str(tmp_path / "dsn"), *extra]
+    )
+    source = AsyncMock()
+    source.list_incremental_changes.return_value = [
+        ChangeRow(task_id=f"task-{index}", revision=index, changed_at="now", deleted=False) for index in (1, 2, 3)
+    ]
+    source.fetch_task.side_effect = lambda task_id: {**aggregate}
+    return args, source, cursor
+
+
+_OK = {"entities_upserted": 1, "edges_upserted": 1}
+
+
+@pytest.mark.asyncio
+async def test_timed_out_task_is_reported_and_tried_again_next_run(aggregate, tmp_path, capsys, monkeypatch):
+    args, source, cursor = _three_tasks(aggregate, tmp_path)
+    client = AsyncMock()
+    client.ingest.side_effect = [_OK, httpx.ReadTimeout("timed out"), _OK]
+    pause = AsyncMock()
+    monkeypatch.setattr("asyncio.sleep", pause)
+
+    report = await execute(args, source=source, client=client)
+    assert report["timed_out"] == ["task-2"] and "remaining" not in report
+    pause.assert_awaited_once_with(60)
+    assert read_cursor(cursor) == {"task-1": 1, "task-3": 3}
+    assert "task-2" in capsys.readouterr().err
+    assert json.loads((tmp_path / "cursor.timed_out.json").read_text())["counts"] == {"task-2": 1}
+
+    source.list_incremental_changes.return_value = source.list_incremental_changes.return_value[1:2]
+    client.ingest.reset_mock(side_effect=True)
+    client.ingest.return_value = _OK
+    report = await execute(args, source=source, client=client)
+    assert report["retried_last"] == ["task-2"] and report["timed_out"] == []
+    assert read_cursor(cursor) == {"task-1": 1, "task-2": 2, "task-3": 3}
+    assert json.loads((tmp_path / "cursor.timed_out.json").read_text())["counts"] == {}
+
+
+@pytest.mark.asyncio
+async def test_tasks_that_always_time_out_do_not_hold_back_the_ones_behind_them(aggregate, tmp_path, monkeypatch):
+    args, source, cursor = _three_tasks(aggregate, tmp_path)
+    source.list_incremental_changes.return_value = [
+        ChangeRow(task_id=f"task-{index}", revision=index, changed_at="now", deleted=False) for index in (1, 2, 3, 4)
+    ]
+    current = []
+    source.fetch_task.side_effect = lambda task_id: current.append(task_id) or {**aggregate}
+
+    async def ingest(payload):
+        if current[-1] != "task-4":
+            raise httpx.ReadTimeout("timed out")
+        return _OK
+
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    client = AsyncMock()
+    client.ingest.side_effect = ingest
+    now = [1_000_000.0]
+    monkeypatch.setattr("time.time", lambda: now[0])
+
+    first = await execute(args, source=source, client=client)
+    assert first["timed_out"] == ["task-1", "task-2", "task-3"] and first["remaining"] == 1
+    now[0] += 86_400  # the next night
+    second = await execute(args, source=source, client=client)
+    assert read_cursor(cursor) == {"task-4": 4}
+    assert second["timed_out"] == ["task-1", "task-2", "task-3"]
+
+
+@pytest.mark.asyncio
+async def test_cursor_is_on_disk_before_the_next_task_is_sent(aggregate, tmp_path):
+    args, source, cursor = _three_tasks(aggregate, tmp_path)
+    seen = []
+
+    async def ingest(payload):
+        seen.append(read_cursor(cursor))
+        return _OK
+
+    client = AsyncMock()
+    client.ingest.side_effect = ingest
+    await execute(args, source=source, client=client)
+    assert seen == [{}, {"task-1": 1}, {"task-1": 1, "task-2": 2}]
+
+
+@pytest.mark.asyncio
+async def test_no_task_is_started_after_the_run_budget(aggregate, tmp_path, monkeypatch):
+    args, source, cursor = _three_tasks(aggregate, tmp_path)
+    clock = [0.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+
+    async def ingest(payload):
+        clock[0] += 6001
+        return _OK
+
+    client = AsyncMock()
+    client.ingest.side_effect = ingest
+    report = await execute(args, source=source, client=client)
+    assert report["tasks"] == 1 and report["remaining"] == 2
+    assert read_cursor(cursor) == {"task-1": 1}
+
+
+@pytest.mark.asyncio
+async def test_client_waits_for_ingest_longer_than_a_loaded_scrutator_needs(tmp_path):
+    client = LtmClient("http://127.0.0.1:9/v1/ltm/ingest", tmp_path / "token")
+    try:
+        assert client._http.timeout.read == 300.0
+        assert client._http.timeout.connect == 10.0
+    finally:
+        await client.close()
+
+
+def test_main_exits_non_zero_for_the_run_that_timed_out(capsys):
+    timed_out = {**_report_stub(), "blocked": [], "timed_out": ["task-2"]}
+    with patch("tools.muneral_sync.cli._run", new=AsyncMock(return_value=timed_out)):
+        assert main(["--incremental"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_three_timeouts_in_a_row_end_the_run(aggregate, tmp_path, monkeypatch):
+    args, source, cursor = _three_tasks(aggregate, tmp_path)
+    source.list_incremental_changes.return_value = [
+        ChangeRow(task_id=f"task-{index}", revision=index, changed_at="now", deleted=False) for index in (1, 2, 3, 4)
+    ]
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    client = AsyncMock()
+    client.ingest.side_effect = httpx.ReadTimeout("timed out")
+    report = await execute(args, source=source, client=client)
+    assert report["timed_out"] == ["task-1", "task-2", "task-3"] and report["remaining"] == 1
+    assert client.ingest.await_count == 3 and read_cursor(cursor) == {}
+
+
+@pytest.mark.asyncio
+async def test_refused_task_is_not_sent_again_until_it_changes(aggregate, tmp_path, capsys, monkeypatch):
+    args, source, cursor = _three_tasks(aggregate, tmp_path)
+    client = AsyncMock()
+    client.ingest.side_effect = [_OK, _blocked_error(), _OK]
+    await execute(args, source=source, client=client)
+    assert "task-2" in capsys.readouterr().err
+    only = [ChangeRow(task_id="task-2", revision=2, changed_at="now", deleted=False)]
+    source.list_incremental_changes.return_value = only
+    client.ingest.reset_mock(side_effect=True)
+    client.ingest.return_value = _OK
+
+    report = await execute(args, source=source, client=client)
+    assert client.ingest.await_count == 0 and report["tasks"] == 0
+    assert [(b["task_id"], b["held"], b["findings"][0]["rule"]) for b in report["blocked"]] == [
+        ("task-2", True, "pem-private-key")
+    ]
+
+    monkeypatch.setattr("tools.muneral_sync.cli.scanner_fingerprint", lambda: "new rules")
+    report = await execute(args, source=source, client=client)
+    assert client.ingest.await_count == 1 and report["blocked"] == []
+    assert read_cursor(cursor)["task-2"] == 2
+
+
+@pytest.mark.asyncio
+async def test_refused_task_is_sent_again_after_a_new_revision(aggregate, tmp_path):
+    args, source, cursor = _three_tasks(aggregate, tmp_path)
+    client = AsyncMock()
+    client.ingest.side_effect = [_OK, _blocked_error(), _OK]
+    await execute(args, source=source, client=client)
+    source.list_incremental_changes.return_value = [
+        ChangeRow(task_id="task-2", revision=7, changed_at="now", deleted=False)
+    ]
+    client.ingest.reset_mock(side_effect=True)
+    client.ingest.return_value = _OK
+    report = await execute(args, source=source, client=client)
+    assert client.ingest.await_count == 1 and report["blocked"] == []
+    assert json.loads((tmp_path / "cursor.blocked.json").read_text())["tasks"] == {}
+
+
+_CARD = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+_NOT_A_CARD = "5f6e7d8c-9b0a-4f1e-a2d3-c4b5a6978877"
+
+
+class _TasksConnection:
+    """Stands for the task table: refuses what asyncpg and the read-only transaction would refuse."""
+
+    def __init__(self, ids: set[str], error: Exception | None = None):
+        self.ids, self.error, self.open, self.queries = ids, error, False, 0
+
+    def transaction(self, *, isolation, readonly):
+        assert isolation == "repeatable_read" and readonly is True
+        connection = self
+
+        class Transaction:
+            async def __aenter__(self):
+                connection.open = True
+
+            async def __aexit__(self, *_args):
+                connection.open = False
+                return False
+
+        return Transaction()
+
+    async def fetch(self, sql, *args):
+        assert self.open, "read outside the read-only transaction"
+        assert sql == "SELECT id FROM tasks WHERE id = ANY($1::uuid[])"
+        (wanted,) = args
+        assert isinstance(wanted, list)
+        parsed = {uuid.UUID(value) for value in wanted}  # ValueError on what is not a UUID
+        self.queries += 1
+        if self.error:
+            raise self.error
+        return [{"id": value} for value in parsed if str(value) in self.ids]
+
+    async def close(self):
+        return None
+
+
+def _finding(span: str) -> Finding:
+    return Finding("gitleaks:generic-api-key", "CRITICAL", 1, hashlib.sha256(span.encode()).hexdigest())
+
+
+def _card_client(tmp_path, spans, connection):
+    credential = tmp_path / "token"
+    credential.write_text("writer")
+    http = AsyncMock()
+    response = MagicMock()
+    response.json.return_value = {
+        "job_id": "j",
+        "status": "done",
+        "entities_upserted": 1,
+        "edges_upserted": 0,
+        "idempotent_noop": False,
+    }
+    http.post.return_value = response
+    source = MuneralSource("postgresql://redacted", connect=AsyncMock(return_value=connection))
+    client = LtmClient(
+        "http://127.0.0.1:9/v1/ltm/ingest",
+        credential,
+        http=http,
+        scanner=lambda text: ScanResult([_finding(span) for span in spans], VERDICT_CRITICAL),
+        existing_task_ids=source.existing_task_ids,
+    )
+    return client, http
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card", [_CARD, _CARD.upper()], ids=["lowercase", "uppercase"])
+async def test_the_id_of_an_existing_task_is_no_finding(tmp_path, card):
+    connection = _TasksConnection({_CARD})
+    client, http = _card_client(tmp_path, [card], connection)
+    await client.ingest({"description": f"see\n{card}"})
+    assert http.post.await_count == 1 and connection.queries == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [_NOT_A_CARD],
+        [f"secret_id: {_CARD}"],
+        [f"{_CARD}-more"],
+        [_CARD, "something else"],
+        [_CARD, _NOT_A_CARD],
+    ],
+    ids=["not-a-task", "longer-span", "uuid-inside-token", "second-finding", "second-uuid"],
+)
+async def test_every_other_finding_still_refuses_the_task(tmp_path, spans):
+    client, http = _card_client(tmp_path, spans, _TasksConnection({_CARD}))
+    with pytest.raises(ScanError) as refused:
+        await client.ingest({"description": " ".join(spans)})
+    assert refused.value.blocked and http.post.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_failed_task_lookup_sends_nothing(tmp_path):
+    client, http = _card_client(tmp_path, [_CARD], _TasksConnection({_CARD}, error=OSError("connection lost")))
+    with pytest.raises(OSError):
+        await client.ingest({"description": _CARD})
+    assert http.post.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_the_run_gives_the_client_the_task_lookup(tmp_path):
+    (tmp_path / "dsn").write_text("postgresql://redacted")
+    args = parse_args(["--incremental", "--dsn-credential", str(tmp_path / "dsn")])
+    with (
+        patch("tools.muneral_sync.cli.execute", new=AsyncMock(return_value={})),
+        patch("tools.muneral_sync.cli.LtmClient") as client_class,
+    ):
+        client_class.return_value.close = AsyncMock()
+        await _run(args)
+    lookup = client_class.call_args.kwargs["existing_task_ids"]
+    assert lookup.__func__ is MuneralSource.existing_task_ids
+
+
+def _refusing_client(tmp_path, refused: set[str], status: int) -> tuple[LtmClient, list[str]]:
+    """The real client against a server that answers DELETE /v1/ltm/source as Scrutator refuses it."""
+    credential = tmp_path / "token"
+    credential.write_text("writer")
+    asked: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert request.method == "DELETE" and request.url.path == "/v1/ltm/source"
+        task_id = json.loads(request.content)["source_path"].removeprefix("muneral://task/")
+        asked.append(task_id)
+        if task_id in refused:
+            return httpx.Response(status, json={"detail": "source path outside LTM writer scope"})
+        counts = ("chunks_deleted", "entity_sources_deleted", "edge_sources_deleted", "edges_deleted")
+        return httpx.Response(200, json={**dict.fromkeys((*counts, "entities_deleted"), 0), "idempotent_noop": False})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    return LtmClient("http://127.0.0.1:9/v1/ltm/ingest", credential, http=http), asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 503])
+async def test_a_refused_delete_is_counted_and_the_rest_is_done(tmp_path, capsys, status):
+    cursor = tmp_path / "cursor.json"
+    args = parse_args(["--incremental", "--cursor-file", str(cursor), "--dsn-credential", str(tmp_path / "dsn")])
+    source = AsyncMock()
+    source.list_incremental_changes.return_value = [
+        ChangeRow(task_id=f"task-{index}", revision=index, changed_at="now", deleted=True) for index in (1, 2, 3)
+    ]
+    client, asked = _refusing_client(tmp_path, {"task-1", "task-2"}, status)
+    report = await execute(args, source=source, client=client)
+    assert asked == ["task-1", "task-2", "task-3"]
+    assert report["tombstones_refused"] == 2 and report["tombstones"] == 1
+    assert read_cursor(cursor) == {"task-3": 3}
+    said = capsys.readouterr().err
+    assert "2 deleted tasks could not be removed" in said
+    assert "task-1" not in json.dumps(report)
+
+
+def test_main_exits_non_zero_when_a_delete_was_refused(capsys):
+    refused = {**_report_stub(), "blocked": [], "timed_out": [], "tombstones_refused": 1}
+    with patch("tools.muneral_sync.cli._run", new=AsyncMock(return_value=refused)):
+        assert main(["--incremental"]) == 1

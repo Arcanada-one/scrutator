@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
+import shutil
+import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from .client import LtmClient
 from .graph import build_ingest_payload
@@ -19,6 +25,13 @@ from .source import ChangeRow, MuneralSource
 
 FULL_BACKFILL_GO = "FULL-MUNERAL-BACKFILL"
 CURSOR_SCHEMA_VERSION = 1
+# No new task is started after this long. 6000 s + one ingest wait (300 s) + one secret scan (60 s) stays
+# under the unit's TimeoutStartSec=2h, so systemd does not end a run with a request in flight.
+RUN_START_BUDGET_SECONDS = 6000
+# After a timeout the run waits, then goes on with the next task; this many in a row end it.
+TIMEOUT_PAUSE_SECONDS = 60
+MAX_TIMEOUTS_IN_A_ROW = 3
+_SEND_TIMEOUTS = (httpx.ReadTimeout, httpx.WriteTimeout)
 
 
 class RunMode(StrEnum):
@@ -93,16 +106,61 @@ def read_cursor(path: Path) -> dict[str, int]:
     return revisions
 
 
+def timed_out_path(cursor_file: Path) -> Path:
+    return cursor_file.with_name(f"{cursor_file.stem}.timed_out.json")
+
+
+def read_timed_out(path: Path) -> dict[str, int]:
+    """Task id -> how often it has timed out since it last went through."""
+    if not path.exists():
+        return {}
+    value = json.loads(path.read_text())
+    if value.get("schema_version") != CURSOR_SCHEMA_VERSION or not isinstance(value.get("counts"), dict):
+        raise ValueError("timed-out file has unsupported schema")
+    return value["counts"]
+
+
+def blocked_path(cursor_file: Path) -> Path:
+    return cursor_file.with_name(f"{cursor_file.stem}.blocked.json")
+
+
+def scanner_fingerprint() -> str:
+    """Changes when the rules, the reviewed exceptions or the gitleaks binary change."""
+    digest = hashlib.sha256()
+    for name in ("secretscan.py", "secret_allowlist.json"):
+        digest.update(Path(__file__).with_name(name).read_bytes())
+    gitleaks = shutil.which("gitleaks")
+    if gitleaks:
+        found = os.stat(gitleaks)
+        digest.update(f"{gitleaks}:{found.st_size}:{found.st_mtime_ns}".encode())
+    return digest.hexdigest()
+
+
+def read_blocked(path: Path, fingerprint: str) -> dict[str, dict[str, Any]]:
+    """Task id -> revision and hashed findings of a refused task; empty when the scanner has changed."""
+    if not path.exists():
+        return {}
+    value = json.loads(path.read_text())
+    if value.get("schema_version") != CURSOR_SCHEMA_VERSION or not isinstance(value.get("tasks"), dict):
+        raise ValueError("blocked file has unsupported schema")
+    return value["tasks"] if value.get("scanner") == fingerprint else {}
+
+
+def write_blocked_atomic(path: Path, fingerprint: str, tasks: dict[str, dict[str, Any]]) -> None:
+    _write_json_atomic(path, {"schema_version": CURSOR_SCHEMA_VERSION, "scanner": fingerprint, "tasks": tasks})
+
+
 def write_cursor_atomic(path: Path, revisions: dict[str, int]) -> None:
+    _write_json_atomic(path, {"schema_version": CURSOR_SCHEMA_VERSION, "revisions": revisions})
+
+
+def write_timed_out_atomic(path: Path, counts: dict[str, int]) -> None:
+    _write_json_atomic(path, {"schema_version": CURSOR_SCHEMA_VERSION, "counts": counts})
+
+
+def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    body = (
-        json.dumps(
-            {"schema_version": CURSOR_SCHEMA_VERSION, "revisions": revisions},
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
-    )
+    body = json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n"
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent, text=True)
     try:
         with os.fdopen(descriptor, "w") as handle:
@@ -135,12 +193,19 @@ def _empty_report(args: Arguments) -> dict[str, Any]:
         "entities": 0,
         "edges": 0,
         "tombstones": 0,
+        "tombstones_refused": 0,
         "hashes": [],
         "entities_upserted": 0,
         "edges_upserted": 0,
         "idempotent_noops": 0,
         "blocked": [],
+        "timed_out": [],
+        "retried_last": [],
     }
+
+
+def _log(message: str) -> None:
+    print(f"muneral-kb-sync: {message}", file=sys.stderr, flush=True)
 
 
 def _name_task(exc: BaseException, task_id: str) -> BaseException:
@@ -150,25 +215,68 @@ def _name_task(exc: BaseException, task_id: str) -> BaseException:
 
 
 async def execute(args: Arguments, *, source: Any, client: Any | None) -> dict[str, Any]:
+    started = time.monotonic()
     changes, revisions = await _work_items(args, source)
+    # Cursor, timeouts and refusals are state of the live incremental run only.
+    keeps_state = args.mode is RunMode.INCREMENTAL and not args.dry_run
+    timeouts: dict[str, int] = {}
+    blocked: dict[str, dict[str, Any]] = {}
+    fingerprint = scanner_fingerprint() if keeps_state else ""
+    timeouts_in_a_row = 0
     next_revisions = dict(revisions)
     entity_keys: set[tuple[str, str]] = set()
     edge_keys: set[tuple[str, str, str]] = set()
     project_ids: set[str] = set()
     report = _empty_report(args)
+    if keeps_state:
+        timeouts = read_timed_out(timed_out_path(args.cursor_file))
+        # A task that has timed out is tried again, behind all the others and the rarest first: three of them
+        # in a row end a run, so in task-id order they would keep every task behind them from being copied.
+        # A tombstone costs no embedding and keeps its place.
+        changes = sorted(changes, key=lambda change: 0 if change.deleted else timeouts.get(change.task_id, 0))
+        # A refused task is not sent or scanned again until its revision or the scanner changes.
+        known = read_blocked(blocked_path(args.cursor_file), fingerprint)
+        for change in changes:
+            entry = known.get(change.task_id)
+            if entry is not None and not change.deleted and entry["revision"] == change.revision:
+                blocked[change.task_id] = entry
+        if blocked_path(args.cursor_file).exists() or blocked:
+            write_blocked_atomic(blocked_path(args.cursor_file), fingerprint, blocked)
+        report["blocked"] = [{"task_id": task, **blocked[task], "held": True} for task in sorted(blocked)]
+        changes = [change for change in changes if change.task_id not in blocked]
+
+    def finished(change: ChangeRow) -> None:
+        next_revisions[change.task_id] = change.revision
+        if keeps_state:
+            write_cursor_atomic(args.cursor_file, next_revisions)
+            if timeouts.pop(change.task_id, None) is not None:
+                write_timed_out_atomic(timed_out_path(args.cursor_file), timeouts)
+
     if args.max_tasks is not None and len(changes) > args.max_tasks:
         report["remaining"] = len(changes) - args.max_tasks
         changes = changes[: args.max_tasks]
-    for change in changes:
+    for position, change in enumerate(changes):
+        if keeps_state and time.monotonic() - started >= RUN_START_BUDGET_SECONDS:
+            report["remaining"] = report.get("remaining", 0) + len(changes) - position
+            break
         report["tasks"] += 1
+        if change.task_id in timeouts and not change.deleted:
+            report["retried_last"].append(change.task_id)
         try:
             if change.deleted:
-                report["tombstones"] += 1
                 if not args.dry_run:
                     if client is None:
                         raise RuntimeError("live sync requires an LTM client")
-                    await client.tombstone("muneral", f"muneral://task/{change.task_id}")
-                next_revisions[change.task_id] = change.revision
+                    try:
+                        await client.tombstone("muneral", f"muneral://task/{change.task_id}")
+                    except httpx.HTTPStatusError as exc:
+                        # The task is still found by search: the cursor stays, the next run asks again,
+                        # and the run ends as failed after the others are done.
+                        report["tombstones_refused"] += 1
+                        _log(f"Muneral task {change.task_id}: delete refused with HTTP {exc.response.status_code}")
+                        continue
+                report["tombstones"] += 1
+                finished(change)
                 continue
             aggregate = await source.fetch_task(change.task_id)
             payload = build_ingest_payload(aggregate)
@@ -180,12 +288,35 @@ async def execute(args: Arguments, *, source: Any, client: Any | None) -> dict[s
                 except ScanError as exc:
                     if not exc.blocked:
                         raise
-                    # A blocked payload is recorded and skipped: the cursor never advances past it,
-                    # so the task is re-scanned on every run until its source content is clean.
+                    # A blocked payload is recorded and skipped: the cursor never advances past it.
                     report["blocked"].append(
                         {"task_id": change.task_id, "revision": change.revision, "findings": exc.findings}
                     )
+                    if keeps_state:
+                        blocked[change.task_id] = {"revision": change.revision, "findings": exc.findings}
+                        write_blocked_atomic(blocked_path(args.cursor_file), fingerprint, blocked)
+                        found = ", ".join(f"{f.get('rule')} {f.get('span_hash')}" for f in exc.findings)
+                        _log(f"Muneral task {change.task_id} refused by the secret scanner: {found}")
                     continue
+                except _SEND_TIMEOUTS as exc:
+                    if not keeps_state:
+                        raise
+                    timeouts[change.task_id] = timeouts.get(change.task_id, 0) + 1
+                    write_timed_out_atomic(timed_out_path(args.cursor_file), timeouts)
+                    _log(
+                        f"Muneral task {change.task_id}: {type(exc).__name__}, {timeouts[change.task_id]} time(s); "
+                        "tried again next run, behind the others"
+                    )
+                    report["timed_out"].append(change.task_id)
+                    timeouts_in_a_row += 1
+                    if timeouts_in_a_row >= MAX_TIMEOUTS_IN_A_ROW:
+                        _log(f"{timeouts_in_a_row} timeouts in a row; run ends here")
+                        report["remaining"] = report.get("remaining", 0) + len(changes) - position - 1
+                        break
+                    # Scrutator may still be computing the abandoned request.
+                    await asyncio.sleep(TIMEOUT_PAUSE_SECONDS)
+                    continue
+                timeouts_in_a_row = 0
                 report["entities_upserted"] += result["entities_upserted"]
                 report["edges_upserted"] += result["edges_upserted"]
                 report["idempotent_noops"] += int(result.get("idempotent_noop", False))
@@ -198,11 +329,13 @@ async def execute(args: Arguments, *, source: Any, client: Any | None) -> dict[s
         if payload.get("project"):
             project_ids.add(str(payload["project"]))
         report["hashes"].append(graph["content_hash"])
-        next_revisions[change.task_id] = change.revision
+        finished(change)
+    if report["tombstones_refused"]:
+        _log(f"{report['tombstones_refused']} deleted tasks could not be removed from the search index")
     report["projects"] = len(project_ids)
     report["entities"] = len(entity_keys)
     report["edges"] = len(edge_keys)
-    if args.mode is RunMode.INCREMENTAL and not args.dry_run:
+    if keeps_state:
         write_cursor_atomic(args.cursor_file, next_revisions)
     return report
 
@@ -212,7 +345,11 @@ async def _run(args: Arguments) -> dict[str, Any]:
     if not dsn:
         raise ValueError("Muneral DSN credential is empty")
     source = MuneralSource(dsn)
-    client = None if args.dry_run else LtmClient(args.endpoint, args.writer_credential)
+    client = (
+        None
+        if args.dry_run
+        else LtmClient(args.endpoint, args.writer_credential, existing_task_ids=source.existing_task_ids)
+    )
     try:
         return await execute(args, source=source, client=client)
     finally:
@@ -224,9 +361,9 @@ async def _run(args: Arguments) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     report = asyncio.run(_run(parse_args(argv)))
     print(json.dumps(report, sort_keys=True, separators=(",", ":")))
-    # Every clean task synced and the cursor advanced, but a blocked task is an unresolved
-    # condition at the source: the run is reported as failed until nothing is blocked.
-    return 1 if report["blocked"] else 0
+    # A refused task is listed in the report and left to its owner: it does not fail the run.
+    # A run in which a task timed out or a delete was refused is reported as failed.
+    return 1 if report.get("timed_out") or report.get("tombstones_refused") else 0
 
 
 if __name__ == "__main__":

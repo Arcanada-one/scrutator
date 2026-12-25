@@ -51,6 +51,7 @@ _CREDENTIAL_KEY = re.compile(
 _SLUG_TIMESTAMP = re.compile(r"\d{8}t\d{4,6}z")
 ALLOWLIST_PATH = Path(__file__).with_name("secret_allowlist.json")
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def is_identifier_slug(value: str) -> bool:
@@ -199,6 +200,29 @@ def _set_verdict(result: ScanResult) -> None:
         if result.findings
         else VERDICT_CLEAN
     )
+
+
+def uuid_findings(result: ScanResult, text: str) -> dict[str, set[str]]:
+    """UUIDs of the text that are by themselves the matched span of a blocking finding.
+
+    Lowercase UUID -> span hashes. A finding carries only the hash of its span, so a UUID inside a longer span
+    (``secret_id: <uuid>``, a token that contains one) is not returned.
+    """
+    blocking = {finding.span_hash for finding in result.findings if finding.severity == SEV_CRITICAL}
+    found: dict[str, set[str]] = {}
+    for value in _UUID.findall(text):
+        if _sha256(value) in blocking:
+            found.setdefault(value.lower(), set()).add(_sha256(value))
+    return found
+
+
+def clear_spans(result: ScanResult, span_hashes: set[str]) -> None:
+    """Downgrade the findings with these spans to INFO and recompute the verdict."""
+    result.findings = [
+        replace(finding, severity=SEV_INFO) if finding.span_hash in span_hashes else finding
+        for finding in result.findings
+    ]
+    _set_verdict(result)
 
 
 def scan_text(text: str, *, info_patterns: list[str] | None = None) -> ScanResult:

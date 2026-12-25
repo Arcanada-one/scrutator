@@ -1,12 +1,13 @@
 [Unit]
-Description=Run Muneral to Scrutator graph sync every five minutes
+Description=Run Muneral to Scrutator graph sync once a night
 
 [Timer]
 Unit=muneral-kb-sync.service
 # Wall-clock schedule, not monotonic-only: a boot-relative timer can stay `elapsed` with no next run after a reboot or a
 # start-limit hit, and nothing fires it again (arcana-prd, since 2026-11-10; Muneral fd0e1fe2).
-OnCalendar=*:0/5
-RandomizedDelaySec=30s
+# 22:15 UTC: a run of at most 2 h ends before the backups and store reconciles of 01:00 to 04:00 UTC.
+OnCalendar=*-*-* 22:15:00 UTC
+RandomizedDelaySec=10min
 AccuracySec=15s
 Persistent=true
 

@@ -68,7 +68,7 @@ def test_service_has_exact_identity_credentials_and_incremental_entrypoint():
     assert "LoadCredential=muneral-db-dsn:/etc/muneral-kb-sync/muneral-db-dsn" in body
     assert "LoadCredential=ltm-writer-token:/etc/muneral-kb-sync/ltm-writer-token" in body
     assert "StateDirectory=muneral-kb-sync/runtime" in body
-    assert "ExecStart=/opt/muneral-kb-sync/current/bin/muneral-kb-sync --incremental --timer --max-tasks 200" in body
+    assert "ExecStart=/opt/muneral-kb-sync/current/bin/muneral-kb-sync --incremental --timer --max-tasks 2000" in body
 
 
 def test_service_hardening_and_retry_are_bounded():
@@ -78,9 +78,8 @@ def test_service_hardening_and_retry_are_bounded():
         "ProtectHome=yes",
         "NoNewPrivileges=yes",
         "ReadWritePaths=/var/lib/muneral-kb-sync/runtime",
-        "TimeoutStartSec=10min",
-        "Restart=on-failure",
-        "RestartSec=30s",
+        "TimeoutStartSec=2h",
+        "Restart=no",
         "StartLimitIntervalSec=10min",
         "StartLimitBurst=4",
     ):
@@ -90,12 +89,12 @@ def test_service_hardening_and_retry_are_bounded():
 def test_timer_is_bounded_persistent_and_not_self_enabling():
     body = TIMER.read_text()
     assert "Unit=muneral-kb-sync.service" in body
-    assert "OnCalendar=*:0/5" in body
+    assert "OnCalendar=*-*-* 22:15:00 UTC" in body
     # A monotonic-only timer is never re-armed after a reboot (fd0e1fe2): the schedule must be wall-clock.
     assert "OnBootSec" not in body
     assert "OnUnitInactiveSec" not in body
     assert "OnUnitActiveSec" not in body
-    assert "RandomizedDelaySec=30s" in body
+    assert "RandomizedDelaySec=10min" in body
     assert "Persistent=true" in body
     assert "WantedBy=timers.target" in body
 
@@ -530,21 +529,10 @@ def _minutes(value: str) -> int:
     return int(value[: -len("min")])
 
 
-def test_the_start_limit_admits_every_timer_start_and_still_stops_a_failing_run():
-    """Every start counts against StartLimit*, successful ones too (seen 2026-11-13 15:15 CET: three green runs,
-    then `start-limit-hit` on the fourth). The limit must leave room for all timer starts that can fall in the
-    window, counted generously (the boundary included), plus at least one retry."""
-    service = SERVICE.read_text()
-    timer = TIMER.read_text()
-    interval = _minutes(
-        next(line.split("=", 1)[1] for line in service.splitlines() if line.startswith("StartLimitIntervalSec="))
-    )
-    burst = int(next(line.split("=", 1)[1] for line in service.splitlines() if line.startswith("StartLimitBurst=")))
-    calendar = next(line.split("=", 1)[1] for line in timer.splitlines() if line.startswith("OnCalendar="))
-    assert calendar.startswith("*:0/"), calendar
-    period = int(calendar.split("/", 1)[1])
-    timer_starts_in_window = interval // period + 1  # boundary included
-    assert burst >= timer_starts_in_window + 1, (interval, period, burst)
-    # and it still ends a failing run: a bounded number of retries, not an unbounded loop
-    assert burst <= 6
-    assert "Restart=on-failure" in service and "RestartSec=30s" in service
+def test_a_failed_nightly_run_is_not_restarted_into_the_backup_hours():
+    """One start a night, at most TimeoutStartSec long: 22:15 UTC + 10 min + 2 h ends before 01:00 UTC."""
+    service = SERVICE.read_text().splitlines()
+    assert "Restart=no" in service
+    assert not [line for line in service if line.startswith(("Restart=on", "Restart=always", "RestartSec="))]
+    assert "TimeoutStartSec=2h" in service
+    assert "OnCalendar=*-*-* 22:15:00 UTC" in TIMER.read_text().splitlines()
