@@ -8,6 +8,8 @@ from typing import Any
 
 import asyncpg
 
+from .leftout import TaskHead
+
 
 @dataclass(frozen=True)
 class ChangeRow:
@@ -118,6 +120,20 @@ class MuneralSource:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
             rows = await conn.fetch("SELECT id FROM tasks ORDER BY id")
         return [str(row["id"]) for row in rows]
+
+    async def list_task_heads(self) -> list[TaskHead]:
+        """Every task with what the left-out list looks at."""
+        conn = await self._get_connection()
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            rows = await conn.fetch("SELECT id, project_id, title FROM tasks ORDER BY id")
+        return [
+            TaskHead(
+                task_id=str(row["id"]),
+                project_id=str(row["project_id"]) if row["project_id"] is not None else None,
+                title=str(row["title"] or ""),
+            )
+            for row in rows
+        ]
 
     async def list_incremental_changes(self, revisions: dict[str, int]) -> list[ChangeRow]:
         conn = await self._get_connection()

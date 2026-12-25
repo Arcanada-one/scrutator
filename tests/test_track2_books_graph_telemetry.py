@@ -151,6 +151,10 @@ async def test_hybrid_search_applies_project_source_type_and_book_filters_in_all
         assert "c.metadata->>'object_type' = ANY" in segment
         assert "page_end" in segment
         assert "page_start" in segment
+        # without the condition of the partial index PostgreSQL reads every chunk of the namespace
+        for key in ("package_id", "book_id", "object_type"):
+            assert f"c.metadata ? '{key}'" in segment
+        assert "c.metadata->>'page_start' IS NOT NULL" in segment
 
 
 @pytest.mark.asyncio
@@ -1401,3 +1405,19 @@ async def test_ingest_embed_semaphore_bounds_bulk_concurrency():
         )
 
     assert max_in_flight == 1
+
+
+def test_the_page_filter_is_the_expression_of_its_index():
+    from pathlib import Path
+
+    from scrutator.db.repository import PAGE_RANGE_SQL, _build_hybrid_filter_clauses
+
+    root = Path(__file__).parents[1]
+    for name in ("src/scrutator/db/schema.sql", "migrations/009_chunk_page_range_index.sql"):
+        text = " ".join((root / name).read_text().split())
+        index = text[text.rindex("idx_chunks_meta_pages ON chunks") :].split(";")[0]
+        assert f"(({PAGE_RANGE_SQL}))" in index, name
+        assert index.endswith("WHERE metadata->>'page_start' IS NOT NULL"), name
+
+    sql, params = _build_hybrid_filter_clauses(start_idx=4, book_id="b", page_max=25, maturity=None)
+    assert params == ["b", None, 25] and "int4range($5::int, $6::int, '[]')" in sql

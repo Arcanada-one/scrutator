@@ -20,6 +20,7 @@ import httpx
 
 from .client import LtmClient
 from .graph import build_ingest_payload
+from .leftout import LeftOut, read_left_out
 from .secretscan import ScanError
 from .source import ChangeRow, MuneralSource
 
@@ -31,6 +32,9 @@ RUN_START_BUDGET_SECONDS = 6000
 # After a timeout the run waits, then goes on with the next task; this many in a row end it.
 TIMEOUT_PAUSE_SECONDS = 60
 MAX_TIMEOUTS_IN_A_ROW = 3
+# Cursor value of a task that the left-out list took out of the search. No real revision is negative, so the
+# task is copied again as soon as the list no longer names it.
+TAKEN_OUT = -1
 _SEND_TIMEOUTS = (httpx.ReadTimeout, httpx.WriteTimeout)
 
 
@@ -51,6 +55,7 @@ class Arguments:
     cursor_file: Path
     endpoint: str
     max_tasks: int | None = None
+    left_out_file: Path = Path("/run/credentials/left-out.json")
 
 
 def parse_args(argv: list[str] | None = None) -> Arguments:
@@ -64,6 +69,7 @@ def parse_args(argv: list[str] | None = None) -> Arguments:
     parser.add_argument("--timer", action="store_true")
     parser.add_argument("--dsn-credential", type=Path, default=Path("/run/credentials/muneral-db-dsn"))
     parser.add_argument("--writer-credential", type=Path, default=Path("/run/credentials/ltm-writer-token"))
+    parser.add_argument("--left-out-file", type=Path, default=Path("/run/credentials/left-out.json"))
     parser.add_argument("--cursor-file", type=Path, default=Path("/var/lib/muneral-kb-sync/cursor.json"))
     parser.add_argument("--endpoint", default="https://kb.arcanada.ai/v1/ltm/ingest")
     parser.add_argument(
@@ -91,6 +97,7 @@ def parse_args(argv: list[str] | None = None) -> Arguments:
         cursor_file=parsed.cursor_file,
         endpoint=parsed.endpoint,
         max_tasks=parsed.max_tasks,
+        left_out_file=parsed.left_out_file,
     )
 
 
@@ -184,6 +191,22 @@ async def _work_items(args: Arguments, source: Any) -> tuple[list[ChangeRow], di
     return await source.list_incremental_changes(revisions), revisions
 
 
+async def _leave_out(
+    args: Arguments, source: Any, left_out: LeftOut, changes: list[ChangeRow], revisions: dict[str, int]
+) -> tuple[list[ChangeRow], int]:
+    """Drop the changes of left-out tasks; a left-out task that was copied earlier becomes a delete."""
+    named = {head.task_id for head in await source.list_task_heads() if left_out.matches(head)}
+    if args.mode is RunMode.TASK and args.task_id in named:
+        raise ValueError("this task is on the left-out list")
+    kept = [change for change in changes if change.task_id not in named]
+    removals = [
+        ChangeRow(task_id, TAKEN_OUT, None, True)
+        for task_id in sorted(named)
+        if revisions.get(task_id, TAKEN_OUT) != TAKEN_OUT
+    ]
+    return removals + kept, len(named)
+
+
 def _empty_report(args: Arguments) -> dict[str, Any]:
     return {
         "mode": args.mode.value,
@@ -194,6 +217,8 @@ def _empty_report(args: Arguments) -> dict[str, Any]:
         "edges": 0,
         "tombstones": 0,
         "tombstones_refused": 0,
+        "left_out": 0,
+        "taken_out": 0,
         "hashes": [],
         "entities_upserted": 0,
         "edges_upserted": 0,
@@ -214,9 +239,10 @@ def _name_task(exc: BaseException, task_id: str) -> BaseException:
     return exc
 
 
-async def execute(args: Arguments, *, source: Any, client: Any | None) -> dict[str, Any]:
+async def execute(args: Arguments, *, source: Any, client: Any | None, left_out: LeftOut) -> dict[str, Any]:
     started = time.monotonic()
     changes, revisions = await _work_items(args, source)
+    changes, left_out_count = await _leave_out(args, source, left_out, changes, revisions)
     # Cursor, timeouts and refusals are state of the live incremental run only.
     keeps_state = args.mode is RunMode.INCREMENTAL and not args.dry_run
     timeouts: dict[str, int] = {}
@@ -228,6 +254,7 @@ async def execute(args: Arguments, *, source: Any, client: Any | None) -> dict[s
     edge_keys: set[tuple[str, str, str]] = set()
     project_ids: set[str] = set()
     report = _empty_report(args)
+    report["left_out"] = left_out_count
     if keeps_state:
         timeouts = read_timed_out(timed_out_path(args.cursor_file))
         # A task that has timed out is tried again, behind all the others and the rarest first: three of them
@@ -276,6 +303,7 @@ async def execute(args: Arguments, *, source: Any, client: Any | None) -> dict[s
                         _log(f"Muneral task {change.task_id}: delete refused with HTTP {exc.response.status_code}")
                         continue
                 report["tombstones"] += 1
+                report["taken_out"] += int(change.revision == TAKEN_OUT)
                 finished(change)
                 continue
             aggregate = await source.fetch_task(change.task_id)
@@ -344,6 +372,7 @@ async def _run(args: Arguments) -> dict[str, Any]:
     dsn = args.dsn_credential.read_text().strip()
     if not dsn:
         raise ValueError("Muneral DSN credential is empty")
+    left_out = read_left_out(args.left_out_file)
     source = MuneralSource(dsn)
     client = (
         None
@@ -351,7 +380,7 @@ async def _run(args: Arguments) -> dict[str, Any]:
         else LtmClient(args.endpoint, args.writer_credential, existing_task_ids=source.existing_task_ids)
     )
     try:
-        return await execute(args, source=source, client=client)
+        return await execute(args, source=source, client=client, left_out=left_out)
     finally:
         await source.close()
         if client is not None:

@@ -7,6 +7,7 @@ readonly state_dir="${MUNERAL_KB_SYNC_STATE_DIR:-/var/lib/muneral-kb-sync/runtim
 readonly credentials_dir="${CREDENTIALS_DIRECTORY:-/etc/muneral-kb-sync}"
 readonly dsn_credential="${credentials_dir}/muneral-db-dsn"
 readonly writer_credential="${credentials_dir}/ltm-writer-token"
+readonly left_out_file="${credentials_dir}/left-out.json"
 readonly cursor_file="${state_dir}/cursor.json"
 readonly endpoint="${MUNERAL_KB_SYNC_ENDPOINT:-http://127.0.0.1:8310/v1/ltm/ingest}"
 
@@ -21,14 +22,14 @@ fi
 
 for argument in "$@"; do
     case "$argument" in
-        --dsn-credential | --dsn-credential=* | --writer-credential | --writer-credential=* | --cursor-file | --cursor-file=* | --endpoint | --endpoint=*)
+        --dsn-credential | --dsn-credential=* | --writer-credential | --writer-credential=* | --cursor-file | --cursor-file=* | --left-out-file | --left-out-file=* | --endpoint | --endpoint=*)
             echo "credential, cursor, and endpoint paths are controlled by the wrapper" >&2
             exit 64
             ;;
     esac
 done
 
-for credential in "$dsn_credential" "$writer_credential"; do
+for credential in "$dsn_credential" "$writer_credential" "$left_out_file"; do
     if [[ -L "$credential" || ! -f "$credential" || ! -r "$credential" ]]; then
         echo "required credential is unavailable" >&2
         exit 78
@@ -61,4 +62,5 @@ exec "$python_bin" -m tools.muneral_sync.cli "$@" \
     --dsn-credential "$dsn_credential" \
     --writer-credential "$writer_credential" \
     --cursor-file "$cursor_file" \
+    --left-out-file "$left_out_file" \
     --endpoint "$endpoint"

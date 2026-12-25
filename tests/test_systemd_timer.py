@@ -64,7 +64,9 @@ def test_service_has_exact_identity_credentials_and_incremental_entrypoint():
     body = SERVICE.read_text()
     assert "User=muneral-kb-sync" in body
     assert "Group=muneral-kb-sync" in body
-    assert body.count("LoadCredential=") == 2
+    assert body.count("LoadCredential=") == 3
+    assert "LoadCredential=left-out.json:/etc/muneral-kb-sync/left-out.json" in body
+    assert "ConditionPathExists=/etc/muneral-kb-sync/left-out.json" not in body
     assert "LoadCredential=muneral-db-dsn:/etc/muneral-kb-sync/muneral-db-dsn" in body
     assert "LoadCredential=ltm-writer-token:/etc/muneral-kb-sync/ltm-writer-token" in body
     assert "StateDirectory=muneral-kb-sync/runtime" in body
@@ -132,6 +134,7 @@ def _runner_fixture(tmp_path: Path) -> tuple[dict[str, str], Path]:
     state.mkdir()
     (credentials / "muneral-db-dsn").write_text("dsn-secret-sentinel\n")
     (credentials / "ltm-writer-token").write_text("writer-secret-sentinel\n")
+    (credentials / "left-out.json").write_text("{}\n")
     fake_python = tmp_path / "python"
     fake_python.write_text(
         "#!/bin/sh\n"
@@ -165,6 +168,16 @@ def test_runner_passes_only_credential_paths_and_preserves_full_mode_args(tmp_pa
     assert "--writer-credential" in args_file.read_text()
     assert "dsn-secret-sentinel" not in combined
     assert "writer-secret-sentinel" not in combined
+
+
+def test_runner_refuses_to_start_without_the_left_out_list(tmp_path):
+    env, args_file = _runner_fixture(tmp_path)
+    assert _run([str(RUNNER), "--incremental"], env=env).returncode == 0
+    assert "--left-out-file" in args_file.read_text()
+    args_file.unlink()
+    (tmp_path / "credentials" / "left-out.json").unlink()
+    assert _run([str(RUNNER), "--incremental"], env=env).returncode == 78
+    assert not args_file.exists()
 
 
 def test_release_runtime_requirements_are_fully_pinned():

@@ -9,6 +9,7 @@ StartLimitIntervalSec=10min
 StartLimitBurst=4
 ConditionPathExists=/etc/muneral-kb-sync/muneral-db-dsn
 ConditionPathExists=/etc/muneral-kb-sync/ltm-writer-token
+# A missing list must be seen as a failed run, not as a skipped one: no condition on it.
 
 [Service]
 Type=oneshot
@@ -16,6 +17,7 @@ User=muneral-kb-sync
 Group=muneral-kb-sync
 LoadCredential=muneral-db-dsn:/etc/muneral-kb-sync/muneral-db-dsn
 LoadCredential=ltm-writer-token:/etc/muneral-kb-sync/ltm-writer-token
+LoadCredential=left-out.json:/etc/muneral-kb-sync/left-out.json
 StateDirectory=muneral-kb-sync/runtime
 StateDirectoryMode=0750
 WorkingDirectory=/opt/muneral-kb-sync/current

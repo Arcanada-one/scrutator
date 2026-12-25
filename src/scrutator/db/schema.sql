@@ -75,6 +75,10 @@ CREATE INDEX IF NOT EXISTS idx_chunks_meta_object_id
     ON chunks ((metadata->>'package_id'), (metadata->>'object_id')) WHERE metadata ? 'object_id';
 CREATE INDEX IF NOT EXISTS idx_chunks_meta_page_start
     ON chunks (((metadata->>'page_start')::int)) WHERE metadata ? 'page_start';
+CREATE INDEX IF NOT EXISTS idx_chunks_meta_pages
+    ON chunks USING gist ((int4range((metadata->>'page_start')::int,
+        GREATEST((metadata->>'page_start')::int, (metadata->>'page_end')::int), '[]')))
+    WHERE metadata->>'page_start' IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS sparse_vectors (
     chunk_id UUID REFERENCES chunks(id) ON DELETE CASCADE PRIMARY KEY,

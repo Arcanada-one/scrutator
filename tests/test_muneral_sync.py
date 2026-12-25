@@ -16,14 +16,15 @@ from tools.muneral_sync.cli import (
     FULL_BACKFILL_GO,
     RunMode,
     _run,
-    execute,
     main,
     parse_args,
     read_cursor,
     write_cursor_atomic,
 )
+from tools.muneral_sync.cli import execute as run_with_list
 from tools.muneral_sync.client import LtmClient, ProtocolError
 from tools.muneral_sync.graph import build_ingest_payload, canonical_hash
+from tools.muneral_sync.leftout import LeftOut
 from tools.muneral_sync.secretscan import (
     VERDICT_CLEAN,
     VERDICT_CRITICAL,
@@ -35,6 +36,16 @@ from tools.muneral_sync.secretscan import (
     scan_text,
 )
 from tools.muneral_sync.source import ChangeRow, MuneralSource
+
+CLOSED_PROJECT = "7d2c0e8a-4b7e-4c01-8d33-0000000000aa"
+LEFT_OUT = LeftOut(projects=frozenset({CLOSED_PROJECT}), title_words=None)
+
+
+async def execute(args, *, source, client):
+    """The run with a left-out list that names none of the tasks."""
+    source.list_task_heads = AsyncMock(return_value=[])
+    return await run_with_list(args, source=source, client=client, left_out=LEFT_OUT)
+
 
 FIXTURE = Path(__file__).parent / "fixtures/muneral_task_aggregate.json"
 INGEST_RESPONSE_FIXTURE = Path(__file__).parent / "fixtures/scrutator_structured_ingest_response.testclient.json"
@@ -1058,7 +1069,10 @@ async def test_a_failed_task_lookup_sends_nothing(tmp_path):
 @pytest.mark.asyncio
 async def test_the_run_gives_the_client_the_task_lookup(tmp_path):
     (tmp_path / "dsn").write_text("postgresql://redacted")
-    args = parse_args(["--incremental", "--dsn-credential", str(tmp_path / "dsn")])
+    (tmp_path / "list").write_text(json.dumps({"schema_version": 1, "projects": [CLOSED_PROJECT], "title_words": []}))
+    args = parse_args(
+        ["--incremental", "--dsn-credential", str(tmp_path / "dsn"), "--left-out-file", str(tmp_path / "list")]
+    )
     with (
         patch("tools.muneral_sync.cli.execute", new=AsyncMock(return_value={})),
         patch("tools.muneral_sync.cli.LtmClient") as client_class,

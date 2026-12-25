@@ -36,6 +36,21 @@ _DEPENDENCY_RELATIONS = {
 }
 
 
+# An address of a person in a card stays in Muneral and is not copied. `git@host` is a login name, not a person.
+_EMAIL = re.compile(r"(?<![\w.%+-])(?!git@)[\w.%+-]+@(?:[^\W_](?:[\w-]*[^\W_])?\.)+[^\W\d_]{2,}")
+EMAIL_MASK = "<e-mail>"
+
+
+def mask_emails(value: Any) -> Any:
+    if isinstance(value, str):
+        return _EMAIL.sub(EMAIL_MASK, value)
+    if isinstance(value, dict):
+        return {key: mask_emails(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [mask_emails(item) for item in value]
+    return value
+
+
 def _json_value(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(key): _json_value(item) for key, item in value.items() if key not in _VOLATILE_KEYS}
@@ -115,7 +130,7 @@ def canonical_snapshot(aggregate: dict[str, Any]) -> dict[str, Any]:
         "slug": _json_value(project_source.get("slug")),
     }
     tags = sorted({normalize_token(str(tag)) for tag in aggregate.get("tags", []) if normalize_token(str(tag))})
-    return {
+    snapshot = {
         "task": task,
         "project": project,
         "tags": tags,
@@ -124,6 +139,7 @@ def canonical_snapshot(aggregate: dict[str, Any]) -> dict[str, Any]:
         "agents": _normalize_agents(aggregate.get("agents", [])),
         "activity": _normalize_activity(aggregate.get("activity", [])),
     }
+    return mask_emails(snapshot)
 
 
 def canonical_bytes(aggregate: dict[str, Any]) -> bytes:

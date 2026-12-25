@@ -873,6 +873,13 @@ def _generation_cte(generation: GenerationEligibility | None, start_index: int) 
     return eligibility_cte(generation, start_index)
 
 
+# First to last page of a chunk; a last page before the first one counts as one page.
+PAGE_RANGE_SQL = (
+    "int4range((metadata->>'page_start')::int, "
+    "GREATEST((metadata->>'page_start')::int, (metadata->>'page_end')::int), '[]')"
+)
+
+
 def _build_hybrid_filter_clauses(
     *,
     start_idx: int,
@@ -886,7 +893,11 @@ def _build_hybrid_filter_clauses(
     page_max: int | None = None,
     include_damaged: bool = False,
 ) -> tuple[str, list[Any]]:
-    """Build parameterized WHERE clauses applied identically across every candidate CTE."""
+    """Build parameterized WHERE clauses applied identically across every candidate CTE.
+
+    `metadata ? '<key>'` repeats the condition of the partial index on that key (migration 008): PostgreSQL does not
+    conclude it from the comparison and would read every chunk of the namespace.
+    """
     clauses: list[str] = []
     params: list[Any] = []
     idx = start_idx
@@ -912,29 +923,29 @@ def _build_hybrid_filter_clauses(
         idx += 1
 
     if package_id is not None:
-        clauses.append(f"AND c.metadata->>'package_id' = ${idx}")
+        clauses.append(f"AND c.metadata ? 'package_id' AND c.metadata->>'package_id' = ${idx}")
         params.append(package_id)
         idx += 1
 
     if book_id is not None:
-        clauses.append(f"AND c.metadata->>'book_id' = ${idx}")
+        clauses.append(f"AND c.metadata ? 'book_id' AND c.metadata->>'book_id' = ${idx}")
         params.append(book_id)
         idx += 1
 
     if object_types:
-        clauses.append(f"AND c.metadata->>'object_type' = ANY(${idx}::text[])")
+        clauses.append(f"AND c.metadata ? 'object_type' AND c.metadata->>'object_type' = ANY(${idx}::text[])")
         params.append(list(object_types))
         idx += 1
 
-    if page_min is not None:
-        clauses.append(f"AND COALESCE((c.metadata->>'page_end')::int, (c.metadata->>'page_start')::int) >= ${idx}")
-        params.append(page_min)
-        idx += 1
-
-    if page_max is not None:
-        clauses.append(f"AND (c.metadata->>'page_start')::int <= ${idx}")
-        params.append(page_max)
-        idx += 1
+    if page_min is not None or page_max is not None:
+        # The expression and the condition are those of idx_chunks_meta_pages, else PostgreSQL cannot use it.
+        clauses.append(
+            "AND c.metadata->>'page_start' IS NOT NULL AND "
+            + PAGE_RANGE_SQL.replace("metadata", "c.metadata")
+            + f" && int4range(${idx}::int, ${idx + 1}::int, '[]')"
+        )
+        params.extend([page_min, page_max])
+        idx += 2
 
     return ("\n                      ".join(clauses), params)
 
