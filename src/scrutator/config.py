@@ -36,6 +36,15 @@ class Settings(BaseSettings):
     # SRCH-EMBED-LATENCY-01: omit embed_cache_hit from /v1/search wire JSON by default until
     # strict downstream output schemas (Custodium additionalProperties=false) admit the field.
     telemetry_include_cache_hit: bool = False
+    # Card 4019b568: tokens of one text the embedding model reads (special tokens included) and its
+    # tokenizer, pinned by digest (BAAI/bge-m3 at 5617a9f6, baked into the image by the Dockerfile).
+    # An empty path switches the bound off; a missing or different file stops the start.
+    embedding_model_max_tokens: int = Field(default=512, ge=16, le=8192)
+    model_tokenizer_path: str = "/app/models/bge-m3-tokenizer.json"
+    model_tokenizer_sha256: str = "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08"
+    # Ingest answers name ``chunks_cut`` only when it is above zero, so that strict downstream output
+    # schemas keep accepting them; switch on to have the field always (null: the service did not say).
+    ingest_receipt_include_cut: bool = False
     # SRCH-0038 (D5): namespace whose documents are labelled trust_class="skill" (a routing hint,
     # NOT an execution authorization — see FetchResponse docstring / PRD D5).
     skills_namespace: str = "skills"

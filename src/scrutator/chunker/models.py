@@ -6,7 +6,7 @@ import hashlib
 import uuid
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, field_validator, model_serializer
 
 from scrutator.chunker.splitters import SECTION_SCHEMA_VERSION
 
@@ -40,6 +40,18 @@ class ChunkMetadata(BaseModel):
     section: SectionMeta | None = None
     page_start: int | None = None
     page_end: int | None = None
+    # Tokens of the embedding model and the cut rule; absent while the bound is off.
+    model_tokens: int | None = None
+    chunker: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _without_absent_bound(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in ("model_tokens", "chunker"):
+                if data.get(key) is None:
+                    data.pop(key, None)
+        return data
 
 
 class Chunk(BaseModel):

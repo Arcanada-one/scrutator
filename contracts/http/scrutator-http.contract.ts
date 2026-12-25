@@ -92,6 +92,7 @@ export const BatchIndexSucceededSchema = z.object({
   });
 
 export const BatchIndexResponseSchema = z.object({
+    chunks_cut: z.number().int().nullable().optional(),
     results: z.array(z.union([BatchIndexSucceededSchema, BatchIndexFailedSchema])),
   });
 
@@ -175,9 +176,13 @@ export const BookPackageIngestRequestSchema = z.object({
     project: z.string().nullable().optional(),
     objects_only: z.boolean().optional(),
     include_inactive: z.boolean().optional(),
+    chunker: z.string().nullable().optional(),
+    expected_chunks: z.number().int().nullable().optional(),
+    supplier: z.string().nullable().optional(),
   });
 
 export const BookPackageIngestResponseSchema = z.object({
+    chunks_cut: z.number().int().nullable().optional(),
     package_id: z.string(),
     namespace: z.string(),
     doc_ids: z.array(z.string()).optional(),
@@ -250,6 +255,8 @@ export const ChunkMetadataSchema = z.object({
     section: SectionMetaSchema.nullable().optional(),
     page_start: z.number().int().nullable().optional(),
     page_end: z.number().int().nullable().optional(),
+    model_tokens: z.number().int().nullable().optional(),
+    chunker: z.string().nullable().optional(),
   });
 
 export const ChunkSchema = z.object({
@@ -584,6 +591,7 @@ export const HTTPValidationErrorSchema = z.object({
   });
 
 export const IndexResponseSchema = z.object({
+    chunks_cut: z.number().int().nullable().optional(),
     chunks_indexed: z.number().int(),
     source_path: z.string(),
     namespace: z.string(),

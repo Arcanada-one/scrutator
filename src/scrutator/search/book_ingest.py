@@ -7,7 +7,9 @@ import time
 import uuid
 from typing import Any
 
+from scrutator.chunker import model_limit
 from scrutator.chunker.engine import chunk_document
+from scrutator.chunker.model_limit import split_to_model_limit
 from scrutator.chunker.splitters import compute_doc_id
 from scrutator.chunker.tokenizer import token_count
 from scrutator.db.models import (
@@ -23,17 +25,22 @@ from scrutator.db.repository import (
     upsert_project,
 )
 from scrutator.metrics import metrics
+from scrutator.search.embedder import tally_cuts
 from scrutator.search.indexer import BatchIndexLimitError, _embed_single_document
 from scrutator.search.ingest_safety import scan_injection
 
 _INACTIVE_STATUSES = frozenset({"stale", "rejected"})
+# Chunk metadata names the service or the platform writes; an object's free metadata never carries them in.
+_RESERVED_METADATA_KEYS = ("verified_caller", "ingest_call_key", "supplier_stated_by_sender")
 
 
 def _sha256_prefixed(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageIngestResponse:
+async def ingest_book_package(
+    request: BookPackageIngestRequest, call_key: str | None = None
+) -> BookPackageIngestResponse:
     """Ingest a bounded book-package/2 batch: document slices, objects, and chunk-anchored relations."""
     start = time.monotonic()
 
@@ -79,6 +86,10 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
     ):
         if val is not None:
             provenance_base[key] = val
+    if request.supplier is not None:
+        provenance_base["supplier_stated_by_sender"] = request.supplier
+    if call_key is not None:
+        provenance_base["ingest_call_key"] = call_key
 
     doc_slices = [] if request.objects_only else request.document_slices
     for doc_slice in doc_slices:
@@ -129,11 +140,9 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
         obj_source_path = f"books/{package_id}/objects/{obj.object_id}"
         doc_id = compute_doc_id(namespace, obj_source_path)
         doc_hash = _sha256_prefixed(obj.content)
-        chunk_id = str(uuid.uuid4())
-        chunk_hash = hashlib.sha256(obj.content.encode("utf-8")).hexdigest()
         injection_stamp = scan_injection(obj.content)
 
-        meta: dict[str, Any] = dict(obj.metadata or {})
+        meta: dict[str, Any] = {k: v for k, v in (obj.metadata or {}).items() if k not in _RESERVED_METADATA_KEYS}
         meta.update(provenance_base)
         meta["object_id"] = obj.object_id
         meta["object_type"] = obj.object_type
@@ -158,25 +167,41 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
             "doc_content_hash": doc_hash,
         }
 
-        chunk_dict = {
-            "id": chunk_id,
-            "source_path": obj_source_path,
-            "source_type": "book_object",
-            "chunk_index": 0,
-            "parent_id": None,
-            "content": obj.content,
-            "content_hash": chunk_hash,
-            "metadata": meta,
-            "token_count": token_count(obj.content),
-        }
-        sources_to_persist.append((obj_source_path, [chunk_dict]))
-        all_texts.append(obj.content)
+        # A long object is several chunks of one source; its first chunk carries the relations.
+        chunk_dicts = []
+        for number, piece in enumerate(split_to_model_limit(obj.content)):
+            piece_meta = dict(meta)
+            if model_limit.enabled():
+                piece_meta["model_tokens"] = model_limit.model_tokens(piece)
+                piece_meta["chunker"] = model_limit.chunker_id()
+            chunk_dicts.append(
+                {
+                    "id": str(uuid.uuid4()),
+                    "source_path": obj_source_path,
+                    "source_type": "book_object",
+                    "chunk_index": number,
+                    "parent_id": None,
+                    "content": piece,
+                    "content_hash": hashlib.sha256(piece.encode("utf-8")).hexdigest(),
+                    "metadata": piece_meta,
+                    "token_count": token_count(piece),
+                }
+            )
+            all_texts.append(piece)
+        sources_to_persist.append((obj_source_path, chunk_dicts))
         doc_ids.append(doc_id)
         content_hashes[obj_source_path] = doc_hash
-        local_object_chunks[obj.object_id] = (chunk_id, obj.object_type)
+        local_object_chunks[obj.object_id] = (chunk_dicts[0]["id"], obj.object_type)
         objects_indexed += 1
 
     total_chunks = len(all_texts)
+    if request.chunker is not None and (not model_limit.enabled() or request.chunker != model_limit.count_identity()):
+        raise BatchIndexLimitError("book-package ingest: the sender counted with another chunker; nothing was written")
+    if request.expected_chunks is not None and request.expected_chunks != total_chunks:
+        raise BatchIndexLimitError(
+            f"book-package ingest: the sender counted {request.expected_chunks} chunks, this service makes "
+            f"{total_chunks}; nothing was written"
+        )
     if total_chunks > BOOK_PACKAGE_MAX_CHUNKS:
         raise BatchIndexLimitError(f"book-package ingest exceeds {BOOK_PACKAGE_MAX_CHUNKS} chunks ({total_chunks})")
 
@@ -186,8 +211,11 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
 
     # 3. Embed & persist all chunks atomically per source_path
     chunks_indexed = 0
+    chunks_cut: int | None = 0
     if total_chunks > 0:
-        embeddings, sparse_weights = await _embed_single_document(all_texts)
+        with tally_cuts() as tally:
+            embeddings, sparse_weights = await _embed_single_document(all_texts)
+        chunks_cut = tally.chunks_cut
         offset = 0
         for _source_path, chunk_dicts in sources_to_persist:
             count = len(chunk_dicts)
@@ -230,7 +258,7 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
                 continue
             src_chunk_id, src_obj_type = src_info
             tgt_chunk_id, tgt_obj_type = tgt_info
-            rel_props = dict(rel.properties or {})
+            rel_props = {k: v for k, v in (rel.properties or {}).items() if k not in _RESERVED_METADATA_KEYS}
             for key, val in (
                 ("origin", rel.origin),
                 ("presented_as_author", rel.presented_as_author),
@@ -277,4 +305,5 @@ async def ingest_book_package(request: BookPackageIngestRequest) -> BookPackageI
         edges_indexed=edges_indexed,
         unresolved_relations=unresolved_relations,
         ingest_ms=round(elapsed_ms, 2),
+        chunks_cut=chunks_cut,
     )

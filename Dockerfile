@@ -3,6 +3,13 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# Card 4019b568: the tokenizer of the embedding model (BAAI/bge-m3, MIT), 17 MB, fetched at BUILD time
+# from a fixed revision and checked by digest. Nothing is downloaded at run time.
+RUN mkdir -p /app/models \
+    && curl -fsSL --retry 3 -o /app/models/bge-m3-tokenizer.json \
+       https://huggingface.co/BAAI/bge-m3/resolve/5617a9f61b028005a4858fdac845db406aefb181/tokenizer.json \
+    && echo "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08  /app/models/bge-m3-tokenizer.json" \
+       | sha256sum -c -
 
 FROM base AS production
 COPY src/ src/

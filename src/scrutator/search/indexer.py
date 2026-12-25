@@ -33,6 +33,7 @@ from scrutator.search.embedder import (
     embed_sparse,
     embed_texts,
     get_ingest_embed_semaphore,
+    tally_cuts,
 )
 from scrutator.search.ingest_safety import scan_injection
 from scrutator.search.skill_promotions import (
@@ -1055,6 +1056,11 @@ def _chunk_dicts(
                 "wikilinks": chunk.metadata.wikilinks,
                 "tags": chunk.metadata.tags,
                 "language": chunk.metadata.language,
+                **(
+                    {"model_tokens": chunk.metadata.model_tokens, "chunker": chunk.metadata.chunker}
+                    if getattr(chunk.metadata, "model_tokens", None) is not None
+                    else {}
+                ),
                 "section": _stamp_doc_id(chunk.metadata.section, namespace, source_path, doc_content_hash)
                 or _fallback_section,
                 "injection": injection,
@@ -1326,7 +1332,8 @@ async def index_document(
 
     # 2. Embed all chunks
     texts = [c.content for c in chunk_result.chunks]
-    embeddings, sparse_weights = await _embed_single_document(texts)
+    with tally_cuts() as tally:
+        embeddings, sparse_weights = await _embed_single_document(texts)
 
     # 3. Ensure namespace (and project) exist
     namespace_id = authorized_namespace_id if authorized_namespace_id is not None else await upsert_namespace(namespace)
@@ -1360,6 +1367,7 @@ async def index_document(
         source_path=source_path,
         namespace=namespace,
         strategy_used=chunk_result.strategy_used,
+        chunks_cut=tally.chunks_cut,
     )
 
 

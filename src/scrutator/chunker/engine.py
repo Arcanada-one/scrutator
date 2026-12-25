@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+from scrutator.chunker import model_limit
 from scrutator.chunker.metadata import detect_language, extract_frontmatter, extract_tags, extract_wikilinks
 from scrutator.chunker.models import Chunk, ChunkMetadata, ChunkResult, SectionMeta
 from scrutator.chunker.splitters import (
@@ -69,8 +70,41 @@ def chunk_document(
     else:
         result = _chunk_sliding_window(content, source_path, file_type, max_tokens, overlap_tokens)
 
+    if model_limit.enabled():
+        result = _bound_to_model(result, source_path)
     _assign_page_ranges(result.chunks)
     return result
+
+
+def _bound_to_model(result: ChunkResult, source_path: str) -> ChunkResult:
+    """Cut every chunk that is longer than the model reads; a chunk that fits stays as it was.
+
+    The first piece keeps the id of the chunk it came from, so children still point at their parent.
+    """
+    chunks: list[Chunk] = []
+    for chunk in result.chunks:
+        pieces = model_limit.split_to_model_limit(chunk.content)
+        if len(pieces) == 1:
+            chunks.append(chunk)
+            continue
+        for number, piece in enumerate(pieces):
+            part = _make_chunk(
+                piece,
+                0,
+                source_path,
+                chunk.metadata.source_type,
+                chunk.metadata.heading_hierarchy or None,
+                chunk.metadata.frontmatter,
+                chunk.parent_id,
+            )
+            if number == 0:
+                part.id = chunk.id
+            chunks.append(part)
+    for index, chunk in enumerate(chunks):
+        chunk.chunk_index = index
+        chunk.metadata.model_tokens = model_limit.model_tokens(chunk.content)
+        chunk.metadata.chunker = model_limit.chunker_id()
+    return ChunkResult(chunks=chunks, strategy_used=result.strategy_used)
 
 
 def _make_chunk(

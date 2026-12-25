@@ -34,6 +34,8 @@ class MetricsRegistry:
         self._embed_cache_hits: int = 0
         self._embed_cache_misses: int = 0
         self._query_pair_fallbacks: int = 0
+        self._embed_inputs_cut: int = 0
+        self._embed_inputs_cut_unknown: int = 0
 
     def observe_stage_ms(self, stage: str, duration_ms: float) -> None:
         seconds = max(0.0, float(duration_ms)) / 1000.0
@@ -62,6 +64,11 @@ class MetricsRegistry:
     def inc_graph_traverse(self, status: str = "ok") -> None:
         with self._lock:
             self._graph_traverse_requests[status] += 1
+
+    def inc_embed_inputs(self, cut: int = 0, unknown: int = 0) -> None:
+        with self._lock:
+            self._embed_inputs_cut += int(cut)
+            self._embed_inputs_cut_unknown += int(unknown)
 
     def inc_embed_cache_hit(self) -> None:
         with self._lock:
@@ -140,6 +147,12 @@ class MetricsRegistry:
             lines.append("# HELP scrutator_query_pair_fallback_total Queries without the one-call vector pair.")
             lines.append("# TYPE scrutator_query_pair_fallback_total counter")
             lines.append(f"scrutator_query_pair_fallback_total {self._query_pair_fallbacks}")
+            lines.append("# HELP scrutator_embedding_inputs_cut_total Texts the embedding service did not read whole.")
+            lines.append("# TYPE scrutator_embedding_inputs_cut_total counter")
+            lines.append(f"scrutator_embedding_inputs_cut_total {self._embed_inputs_cut}")
+            lines.append("# HELP scrutator_embedding_inputs_cut_unknown_total Texts for which the service did not say.")
+            lines.append("# TYPE scrutator_embedding_inputs_cut_unknown_total counter")
+            lines.append(f"scrutator_embedding_inputs_cut_unknown_total {self._embed_inputs_cut_unknown}")
 
         # DB & corpus gauges (live, fail-soft)
         if db_pool_size is not None:

@@ -17,6 +17,8 @@ import pytest
 # a test run must never create the production log directory on a runner. Set before `scrutator.config`
 # is imported by the lines below.
 os.environ.setdefault("SCRUTATOR_ACCESS_LOG_DIR", "")
+# The pinned tokenizer is baked into the image; the suite runs without it unless a test sets its own.
+os.environ.setdefault("SCRUTATOR_MODEL_TOKENIZER_PATH", "")
 
 from scrutator.auth import verifier as _verifier  # noqa: E402
 from scrutator.auth.dependency import require_tenant_context  # noqa: E402

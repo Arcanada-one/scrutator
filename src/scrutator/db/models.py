@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, field_validator, model_serializer, model_validator
+
+from scrutator.config import settings
 
 
 class NamespaceCreate(BaseModel):
@@ -63,7 +66,20 @@ class IndexRequest(BaseModel):
         return v
 
 
-class IndexResponse(BaseModel):
+class _CutReceipt(BaseModel):
+    """``chunks_cut``: texts of this ingest the embedding service did not read whole."""
+
+    chunks_cut: int | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_cut(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if isinstance(data, dict) and not settings.ingest_receipt_include_cut and not data.get("chunks_cut"):
+            data.pop("chunks_cut", None)
+        return data
+
+
+class IndexResponse(_CutReceipt):
     """API response for POST /v1/index."""
 
     chunks_indexed: int
@@ -126,7 +142,7 @@ class BatchIndexFailed(BaseModel):
     error_code: BatchIndexErrorCode
 
 
-class BatchIndexResponse(BaseModel):
+class BatchIndexResponse(_CutReceipt):
     results: list[BatchIndexSucceeded | BatchIndexFailed]
 
 
@@ -858,6 +874,20 @@ class BookPackageIngestRequest(BaseModel):
     project: str | None = None
     objects_only: bool = False
     include_inactive: bool = False
+    # A sender that counted the chunks with this service's code names that code and its count (card 4019b568);
+    # a difference refuses the request before anything is written.
+    chunker: str | None = Field(default=None, max_length=128)
+    expected_chunks: int | None = Field(default=None, ge=0)
+    # The sender's own statement of who supplied the book; stored under a name that says so, never verified.
+    # The bound keeps it far below the ~2704-byte entry ceiling of the GIN index on chunks.metadata.
+    supplier: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("supplier")
+    @classmethod
+    def no_control_characters(cls, v: str | None) -> str | None:
+        if v is not None and any(unicodedata.category(c) == "Cc" for c in v):
+            raise ValueError("must not contain control characters")
+        return v
 
     @field_validator("namespace", "package_id")
     @classmethod
@@ -883,7 +913,7 @@ class BookPackageIngestRequest(BaseModel):
         return self
 
 
-class BookPackageIngestResponse(BaseModel):
+class BookPackageIngestResponse(_CutReceipt):
     """API response for POST /v1/book-package/ingest."""
 
     package_id: str

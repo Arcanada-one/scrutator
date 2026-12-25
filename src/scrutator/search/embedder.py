@@ -13,7 +13,9 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from weakref import WeakKeyDictionary
 
@@ -26,6 +28,7 @@ from tenacity import (
 )
 
 from scrutator.config import settings
+from scrutator.metrics import metrics
 
 logger = logging.getLogger(__name__)
 
@@ -263,6 +266,44 @@ def _finite_dense_sparse_number(value: object) -> bool:
     return _finite_number(value) and abs(float(value)) <= _EXACT_FLOAT32_MAX
 
 
+class CutTally:
+    """What the service said about texts it did not read to the end, during one ingest."""
+
+    def __init__(self) -> None:
+        self.cut = 0
+        self.unknown = 0
+
+    @property
+    def chunks_cut(self) -> int | None:
+        """``None`` (not measured): some answer did not say, and none said that it cut."""
+        return None if self.unknown and not self.cut else self.cut
+
+
+_cut_tally: ContextVar[CutTally | None] = ContextVar("scrutator_cut_tally", default=None)
+
+
+@contextmanager
+def tally_cuts() -> Iterator[CutTally]:
+    tally = CutTally()
+    token = _cut_tally.set(tally)
+    try:
+        yield tally
+    finally:
+        _cut_tally.reset(token)
+
+
+def _note_cuts(data: list[dict]) -> None:
+    cut = sum(1 for item in data if item.get("truncated") is True)
+    unknown = sum(1 for item in data if not isinstance(item.get("truncated"), bool))
+    metrics.inc_embed_inputs(cut=cut, unknown=unknown)
+    if cut:
+        logger.warning("Embedding: the service cut %d of %d texts", cut, len(data))
+    tally = _cut_tally.get()
+    if tally is not None:
+        tally.cut += cut
+        tally.unknown += unknown
+
+
 def _response_data(response: httpx.Response, expected_count: int) -> list[dict]:
     try:
         data = response.json()["data"]
@@ -275,6 +316,7 @@ def _response_data(response: httpx.Response, expected_count: int) -> list[dict]:
     indices = [item.get("index") for item in data]
     if not all(type(index) is int for index in indices) or indices != list(range(expected_count)):
         raise EmbeddingError("Embedding API response index order mismatch")
+    _note_cuts(data)
     return data
 
 

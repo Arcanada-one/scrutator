@@ -6,7 +6,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 
@@ -36,6 +36,7 @@ from scrutator.capability_projection import (
     capability_projection_source_path,
     validate_capability_projection_namespace_base,
 )
+from scrutator.chunker import model_limit
 from scrutator.chunker.engine import chunk_document
 from scrutator.chunker.models import ChunkRequest, ChunkResponse
 from scrutator.config import settings
@@ -124,6 +125,7 @@ from scrutator.request_limits import BoundedRequestBodyMiddleware
 from scrutator.request_rate_limit import SlidingWindowRateLimiter
 from scrutator.search.book_ingest import ingest_book_package
 from scrutator.search.embedder import close_client as close_embedding_client
+from scrutator.search.embedder import tally_cuts
 from scrutator.search.fetcher import fetch as fetch_document
 from scrutator.search.indexer import BatchIndexLimitError, index_document, index_documents, populate_exact_evidence
 from scrutator.search.navigator import build_outline, build_section_context
@@ -137,6 +139,11 @@ async def lifespan(app: FastAPI):
     """Startup: connect to DB and apply schema. Shutdown: close pool."""
     backfill_task: asyncio.Task[int] | None = None
     sparse_backfill_task: asyncio.Task[int] | None = None
+    # Not inside the try below: without the pinned tokenizer the service must not start.
+    if model_limit.enabled():
+        model_limit.require_tokenizer()
+    else:
+        logger.warning("The model token limit is OFF: text behind it gets no vector")
     try:
         await get_pool()
         await apply_schema()
@@ -422,7 +429,9 @@ async def batch_index_endpoint(
     if request.documents[0].namespace not in capability.namespaces:
         raise HTTPException(status_code=403, detail="namespace outside feeder scope")
     try:
-        return BatchIndexResponse(results=await index_documents(request.documents))
+        with tally_cuts() as tally:
+            results = await index_documents(request.documents)
+        return BatchIndexResponse(results=results, chunks_cut=tally.chunks_cut)
     except BatchIndexLimitError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -610,17 +619,24 @@ async def graph_traverse_endpoint(
         raise HTTPException(status_code=503, detail=f"Graph traverse failed: {e}") from e
 
 
+def _call_key(value: str | None) -> str | None:
+    """The header as a call key: 1-256 printable ASCII characters, else nothing is stored."""
+    return value if value and len(value) <= 256 and value.isascii() and value.isprintable() else None
+
+
 @app.post("/v1/book-package/ingest", response_model=BookPackageIngestResponse)
 async def book_package_ingest_endpoint(
     request: BookPackageIngestRequest,
     capability: NamespaceCapability = Depends(require_feeder_capability),
+    x_idempotency_key: str | None = Header(default=None),
 ) -> BookPackageIngestResponse:
     """Native book-package/2 bounded batch ingestion (S2.4)."""
     access_log.note_namespace(request.namespace)
     if request.namespace not in capability.namespaces:
         raise HTTPException(status_code=403, detail="namespace outside feeder scope")
     try:
-        return await ingest_book_package(request)
+        # Custodium sets this header to its own call key; a direct holder of the feeder token may set any value.
+        return await ingest_book_package(request, call_key=_call_key(x_idempotency_key))
     except BatchIndexLimitError as exc:
         metrics.inc_ingest_request("book_package", "error")
         raise HTTPException(status_code=422, detail=str(exc)) from exc

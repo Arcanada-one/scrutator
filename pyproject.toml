@@ -23,6 +23,7 @@ dependencies = [
     "pgvector>=0.3",
     "httpx>=0.28",
     "numpy>=1.26",
+    "tokenizers>=0.22.2",
     "pyjwt[crypto]>=2.10",
 ]
 
