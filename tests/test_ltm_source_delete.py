@@ -274,6 +274,16 @@ class _StatefulDeleteConnection:
             for entity_id in doomed:
                 del self.state["entities"][entity_id]
             return f"DELETE {len(doomed)}"
+        if compact.startswith("UPDATE entities e SET description = NULL"):
+            ids, _, source_path = args
+            touched = 0
+            for entity_id in ids:
+                entity = self.state["entities"].get(entity_id)
+                properties = (entity or {}).get("properties", {})
+                if "muneral_id" in properties and properties.get("source_ref") == source_path:
+                    entity.update(description=None, properties={"muneral_id": properties["muneral_id"]})
+                    touched += 1
+            return f"UPDATE {touched}"
         if compact.startswith("DELETE FROM evidence_documents"):
             # SRCH-0039 NOTE A: source deletion also drops any exact-bytes evidence row so a
             # delete/re-create cannot resurrect a stale one. No evidence rows in this graph fixture.
@@ -345,6 +355,27 @@ async def test_repository_delete_preserves_shared_provenance_and_is_idempotent()
     assert ("shared", 7, "muneral://task/b") in state["entity_sources"]
     assert (11, 7, "muneral://task/b") in state["edge_sources"]
     assert 11 in state["edges"]
+
+
+@pytest.mark.asyncio
+async def test_a_node_another_source_still_names_keeps_only_its_id():
+    """A deleted card whose id is named by another card must not keep its title in the graph."""
+    from scrutator.db.repository import delete_ltm_source
+
+    own = {"muneral_id": "a", "display_name": "secret title", "status": "open", "source_ref": "muneral://task/a"}
+    project = {"muneral_id": "p", "display_name": "Project", "source_ref": "muneral://project/p"}
+    state = _state()
+    state["entities"]["task"].update(description="secret title", properties=dict(own))
+    state["entities"]["shared"].update(description="Project", properties=dict(project))
+    state["entity_sources"].add(("task", 7, "muneral://task/b"))
+    conn = _StatefulDeleteConnection(state)
+    with patch("scrutator.db.repository.get_pool", new_callable=AsyncMock, return_value=_Pool(conn)):
+        await delete_ltm_source(7, "muneral://task/a")
+
+    assert state["entities"]["task"]["properties"] == {"muneral_id": "a"}
+    assert state["entities"]["task"]["description"] is None
+    assert state["entities"]["shared"]["properties"] == project
+    assert state["entities"]["shared"]["description"] == "Project"
 
 
 @pytest.mark.asyncio
@@ -429,3 +460,14 @@ async def test_repository_preserves_association_edge_with_surviving_legacy_chunk
     assert result["edges_deleted"] == 0
     assert 11 in state["edges"]
     assert state["edge_source_chunks"][11] == "other-source-chunk"
+
+
+@pytest.mark.parametrize("field", ["page_min", "page_max"])
+def test_a_page_number_beyond_any_book_is_refused(field):
+    from pydantic import ValidationError
+
+    from scrutator.db.models import SearchRequest
+
+    assert getattr(SearchRequest(query="q", namespace="n", **{field: 1_000_000}), field) == 1_000_000
+    with pytest.raises(ValidationError):
+        SearchRequest(query="q", namespace="n", **{field: 1_000_001})

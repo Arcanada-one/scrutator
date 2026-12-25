@@ -794,6 +794,23 @@ async def delete_ltm_source(namespace_id: int, source_path: str) -> dict[str, in
                 candidate_entity_ids,
             )
         )
+        # A node that another source still names stays, but only as the bare reference that source wrote:
+        # title, status and people came from the source deleted here.
+        await conn.execute(
+            """
+            UPDATE entities e
+            SET description = NULL,
+                properties = jsonb_build_object('muneral_id', e.properties->'muneral_id'),
+                updated_at = NOW()
+            WHERE e.id = ANY($1::uuid[])
+              AND e.namespace_id = $2
+              AND e.properties ? 'muneral_id'
+              AND e.properties->>'source_ref' = $3
+            """,
+            candidate_entity_ids,
+            namespace_id,
+            source_path,
+        )
         # The structured hash is the committed source marker. Remove it only
         # after every associated graph/chunk mutation has succeeded.
         hashes_deleted = _command_count(
