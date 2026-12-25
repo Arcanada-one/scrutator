@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import numpy as np
 
+from scrutator.config import settings
 from scrutator.db.connection import acquire_search_connection, get_pool
 from scrutator.db.exact_generation import matches_generation
 from scrutator.db.kc_generations import GenerationEligibility, eligibility_cte
@@ -22,7 +26,11 @@ from scrutator.db.models import (
 )
 
 if TYPE_CHECKING:
+    import asyncpg
+
     from scrutator.memory.models import MemoryStats
+
+logger = logging.getLogger(__name__)
 
 
 async def upsert_namespace(name: str, description: str | None = None) -> int:
@@ -931,6 +939,75 @@ def _build_hybrid_filter_clauses(
     return ("\n                      ".join(clauses), params)
 
 
+def _dense_arm_cte(arm_rel: str, where_sql: str, *, exact: bool) -> str:
+    """The meaning arm: `semantic_near` picks the nearest chunks, `semantic` ranks them.
+
+    `+ 0` on the distance takes the HNSW index out of the plan, so the filtered rows are ranked exactly.
+    The ranking sorts the materialized rows again: a relaxed iterative scan may return them slightly out
+    of order, and PostgreSQL 17+ would otherwise trust the order of the materialized rows.
+    """
+    distance = "(c.embedding_dense <=> $1) + 0" if exact else "c.embedding_dense <=> $1"
+    return f"""semantic_near AS MATERIALIZED (
+                    SELECT c.id, c.embedding_dense <=> $1 AS distance
+                    FROM {arm_rel} c
+                    WHERE c.namespace_id = $2
+                      AND c.embedding_dense IS NOT NULL
+                      {where_sql}
+                    ORDER BY {distance}, c.id ASC
+                    LIMIT $3
+                ),
+                semantic AS (
+                    SELECT n.id, ROW_NUMBER() OVER (ORDER BY n.distance + 0, n.id ASC) AS rank
+                    FROM semantic_near n
+                )"""
+
+
+async def _few_rows(conn: asyncpg.Connection, namespace_id: int, where_sql: str, filter_params: list[Any]) -> bool:
+    """True when the filtered set is small enough to rank exactly. The count stops one past the limit.
+
+    `where_sql` must number its parameters from $3; $2 is the namespace, as in the search queries.
+    """
+    cap = settings.search_dense_exact_max_rows
+    count = await conn.fetchval(
+        f"""
+        SELECT count(*) FROM (
+            SELECT 1 FROM chunks c
+            WHERE c.namespace_id = $2
+              AND c.embedding_dense IS NOT NULL
+              {where_sql}
+            LIMIT $1
+        ) AS capped
+        """,
+        cap + 1,
+        namespace_id,
+        *filter_params,
+    )
+    return count <= cap
+
+
+async def _fetch_complete(
+    conn: asyncpg.Connection,
+    build_sql: Callable[[bool], str],
+    params: list[Any],
+    *,
+    exact: bool,
+    wanted: int,
+) -> list[Any]:
+    """Run a search; if the index scan stopped before the meaning arm was full, rank exactly instead.
+
+    The index path is taken only when more than `search_dense_exact_max_rows` rows match, so a short arm
+    means the scan hit `hnsw.max_scan_tuples` or its memory bound, never that the rows do not exist.
+    """
+    rows = await conn.fetch(build_sql(exact), *params)
+    if exact:
+        return rows
+    found = rows[0]["dense_rows"] if rows else 0
+    if found >= min(wanted, settings.search_dense_exact_max_rows):
+        return rows
+    logger.warning("meaning search: index scan gave %d of %d rows, ranking exactly instead", found, wanted)
+    return await conn.fetch(build_sql(True), *params)
+
+
 async def hybrid_search(
     query_embedding: list[float],
     query_text: str,
@@ -966,6 +1043,18 @@ async def hybrid_search(
     pool = await get_pool()
     vector = np.array(query_embedding, dtype=np.float32)
     fetch_limit = limit * fetch_multiplier
+    build_filters = partial(
+        _build_hybrid_filter_clauses,
+        maturity=maturity,
+        project=project,
+        source_type=source_type,
+        package_id=package_id,
+        book_id=book_id,
+        object_types=object_types,
+        page_min=page_min,
+        page_max=page_max,
+        include_damaged=include_damaged,
+    )
     # SQL $5 target: full pool for reranker, or final limit otherwise
     sql_final_limit = fetch_limit if return_pool else limit
 
@@ -973,18 +1062,8 @@ async def hybrid_search(
         # 3-way RRF: dense + indexed sparse_postings + FTS
         sparse_tokens = list(query_sparse.keys())
         sparse_vals = [float(v) for v in query_sparse.values()]
-        filter_sql, filter_params = _build_hybrid_filter_clauses(
-            start_idx=8,
-            maturity=maturity,
-            project=project,
-            source_type=source_type,
-            package_id=package_id,
-            book_id=book_id,
-            object_types=object_types,
-            page_min=page_min,
-            page_max=page_max,
-            include_damaged=include_damaged,
-        )
+        count_sql, count_params = build_filters(start_idx=3)
+        filter_sql, filter_params = build_filters(start_idx=8)
         params: list[Any] = [
             vector,
             namespace_id,
@@ -997,20 +1076,13 @@ async def hybrid_search(
         ]
         gen_cte, gen_params = _generation_cte(generation, len(params) + 1)
         params.extend(gen_params)
-        async with acquire_search_connection(pool) as conn:
-            rows = await conn.fetch(
-                f"""
-                WITH {gen_cte}semantic AS (
-                    SELECT c.id, ROW_NUMBER() OVER (
-                        ORDER BY c.embedding_dense <=> $1, c.id ASC
-                    ) AS rank
-                    FROM {arm_rel} c
-                    WHERE c.namespace_id = $2
-                      AND c.embedding_dense IS NOT NULL
-                      {filter_sql}
-                    ORDER BY c.embedding_dense <=> $1, c.id ASC
-                    LIMIT $3
-                ),
+        async with acquire_search_connection(pool, dense_wanted=fetch_limit) as conn:
+            # An eligible generation is a materialized relation: no index, always exact.
+            exact = generation is not None or await _few_rows(conn, namespace_id, count_sql, count_params)
+
+            def build_sql(exact: bool) -> str:
+                return f"""
+                WITH {gen_cte}{_dense_arm_cte(arm_rel, filter_sql, exact=exact)},
                 fulltext AS (
                     SELECT c.id, ROW_NUMBER() OVER (
                         ORDER BY ts_rank_cd(c.textsearch_ru, plainto_tsquery('russian', $4))
@@ -1064,29 +1136,20 @@ async def hybrid_search(
                     r.chunk_id, r.rrf_score,
                     c.content, c.source_path, c.source_type, c.chunk_index,
                     c.metadata, n.name AS namespace_name,
-                    p.name AS project_name
+                    p.name AS project_name,
+                    (SELECT count(*) FROM semantic) AS dense_rows
                 FROM ranked r
                 JOIN chunks c ON c.id = r.chunk_id
                 JOIN namespaces n ON n.id = c.namespace_id
                 LEFT JOIN projects p ON p.id = c.project_id
                 ORDER BY r.rrf_score DESC, r.chunk_id ASC
-                """,
-                *params,
-            )
+                """
+
+            rows = await _fetch_complete(conn, build_sql, params, exact=exact, wanted=fetch_limit)
     else:
         # 2-way RRF: dense + FTS (backward-compatible)
-        filter_sql, filter_params = _build_hybrid_filter_clauses(
-            start_idx=6,
-            maturity=maturity,
-            project=project,
-            source_type=source_type,
-            package_id=package_id,
-            book_id=book_id,
-            object_types=object_types,
-            page_min=page_min,
-            page_max=page_max,
-            include_damaged=include_damaged,
-        )
+        count_sql, count_params = build_filters(start_idx=3)
+        filter_sql, filter_params = build_filters(start_idx=6)
         params = [
             vector,
             namespace_id,
@@ -1097,20 +1160,13 @@ async def hybrid_search(
         ]
         gen_cte, gen_params = _generation_cte(generation, len(params) + 1)
         params.extend(gen_params)
-        async with acquire_search_connection(pool) as conn:
-            rows = await conn.fetch(
-                f"""
-                WITH {gen_cte}semantic AS (
-                    SELECT c.id, ROW_NUMBER() OVER (
-                        ORDER BY c.embedding_dense <=> $1, c.id ASC
-                    ) AS rank
-                    FROM {arm_rel} c
-                    WHERE c.namespace_id = $2
-                      AND c.embedding_dense IS NOT NULL
-                      {filter_sql}
-                    ORDER BY c.embedding_dense <=> $1, c.id ASC
-                    LIMIT $3
-                ),
+        async with acquire_search_connection(pool, dense_wanted=fetch_limit) as conn:
+            # An eligible generation is a materialized relation: no index, always exact.
+            exact = generation is not None or await _few_rows(conn, namespace_id, count_sql, count_params)
+
+            def build_sql(exact: bool) -> str:
+                return f"""
+                WITH {gen_cte}{_dense_arm_cte(arm_rel, filter_sql, exact=exact)},
                 fulltext AS (
                     SELECT c.id, ROW_NUMBER() OVER (
                         ORDER BY ts_rank_cd(c.textsearch_ru, plainto_tsquery('russian', $4))
@@ -1141,15 +1197,16 @@ async def hybrid_search(
                     r.chunk_id, r.rrf_score,
                     c.content, c.source_path, c.source_type, c.chunk_index,
                     c.metadata, n.name AS namespace_name,
-                    p.name AS project_name
+                    p.name AS project_name,
+                    (SELECT count(*) FROM semantic) AS dense_rows
                 FROM ranked r
                 JOIN chunks c ON c.id = r.chunk_id
                 JOIN namespaces n ON n.id = c.namespace_id
                 LEFT JOIN projects p ON p.id = c.project_id
                 ORDER BY r.rrf_score DESC, r.chunk_id ASC
-                """,
-                *params,
-            )
+                """
+
+            rows = await _fetch_complete(conn, build_sql, params, exact=exact, wanted=fetch_limit)
 
     results = []
     for row in rows:
@@ -1956,6 +2013,37 @@ async def fetch_chunks_by_chunk_id(chunk_id: str, allowed_namespace_ids: frozens
     return [_fetch_row_to_dict(row) for row in rows]
 
 
+def _memory_filter_conditions(
+    *,
+    start_idx: int,
+    source_type: str | None,
+    actor: str | None,
+    memory_type: str | None,
+    include_expired: bool,
+    maturity: str | None,
+) -> tuple[list[str], list[Any]]:
+    """WHERE conditions of memory recall, parameters numbered from `start_idx`."""
+    conditions: list[str] = []
+    params: list[Any] = []
+    for expression, value in (
+        ("c.source_type", source_type or None),
+        ("c.metadata->>'actor'", actor or None),
+        ("c.metadata->>'memory_type'", memory_type or None),
+    ):
+        if value is not None:
+            conditions.append(f"{expression} = ${start_idx + len(params)}")
+            params.append(value)
+
+    if not include_expired:
+        conditions.append("(c.metadata->>'valid_until' IS NULL OR c.metadata->>'valid_until' > NOW()::text)")
+
+    # ARAS-0057: pre-ranking maturity floor — bound text[] parameter
+    if maturity is not None:
+        conditions.append(f"c.metadata->>'maturity' = ANY(${start_idx + len(params)}::text[])")
+        params.append(_maturity_values_for_floor(maturity))
+    return conditions, params
+
+
 async def search_with_filters(
     query_text: str,
     namespace_id: int,
@@ -1977,36 +2065,19 @@ async def search_with_filters(
     vector = np.array(query_embedding, dtype=np.float32)
     fetch_limit = limit * 3
 
-    # Build dynamic WHERE clauses
-    conditions: list[str] = []
     params: list[Any] = [vector, namespace_id, fetch_limit, query_text, limit]
-    param_idx = 6  # next parameter index ($6, $7, ...)
+    build_conditions = partial(
+        _memory_filter_conditions,
+        source_type=source_type,
+        actor=actor,
+        memory_type=memory_type,
+        include_expired=include_expired,
+        maturity=maturity,
+    )
+    conditions, filter_params = build_conditions(start_idx=6)
+    params.extend(filter_params)
 
-    if source_type:
-        conditions.append(f"c.source_type = ${param_idx}")
-        params.append(source_type)
-        param_idx += 1
-
-    if actor:
-        conditions.append(f"c.metadata->>'actor' = ${param_idx}")
-        params.append(actor)
-        param_idx += 1
-
-    if memory_type:
-        conditions.append(f"c.metadata->>'memory_type' = ${param_idx}")
-        params.append(memory_type)
-        param_idx += 1
-
-    if not include_expired:
-        conditions.append("(c.metadata->>'valid_until' IS NULL OR c.metadata->>'valid_until' > NOW()::text)")
-
-    # ARAS-0057: pre-ranking maturity floor — bound text[] parameter
-    if maturity is not None:
-        conditions.append(f"c.metadata->>'maturity' = ANY(${param_idx}::text[])")
-        params.append(_maturity_values_for_floor(maturity))
-        param_idx += 1
-
-    gen_cte, gen_params = _generation_cte(generation, param_idx)
+    gen_cte, gen_params = _generation_cte(generation, len(params) + 1)
     params.extend(gen_params)
     arm_rel = "chunks" if generation is None else "eligible"
     extra_where = ""
@@ -2018,20 +2089,14 @@ async def search_with_filters(
         boost_expr = "r.rrf_score * COALESCE((c.metadata->>'importance')::real, 0.5)"
 
     pool = await get_pool()
-    async with acquire_search_connection(pool) as conn:
-        rows = await conn.fetch(
-            f"""
-            WITH {gen_cte}semantic AS (
-                SELECT c.id, ROW_NUMBER() OVER (
-                    ORDER BY c.embedding_dense <=> $1, c.id ASC
-                ) AS rank
-                FROM {arm_rel} c
-                WHERE c.namespace_id = $2
-                  AND c.embedding_dense IS NOT NULL
-                  {extra_where}
-                ORDER BY c.embedding_dense <=> $1, c.id ASC
-                LIMIT $3
-            ),
+    count_conditions, count_params = build_conditions(start_idx=3)
+    count_sql = "".join(f" AND {condition}" for condition in count_conditions)
+    async with acquire_search_connection(pool, dense_wanted=fetch_limit) as conn:
+        exact = generation is not None or await _few_rows(conn, namespace_id, count_sql, count_params)
+
+        def build_sql(exact: bool) -> str:
+            return f"""
+            WITH {gen_cte}{_dense_arm_cte(arm_rel, extra_where, exact=exact)},
             fulltext AS (
                 SELECT c.id, ROW_NUMBER() OVER (
                     ORDER BY ts_rank_cd(c.textsearch_ru, plainto_tsquery('russian', $4))
@@ -2063,15 +2128,16 @@ async def search_with_filters(
                 c.content, c.source_path, c.source_type, c.chunk_index,
                 c.metadata, c.created_at::text,
                 n.name AS namespace_name,
-                p.name AS project_name
+                p.name AS project_name,
+                (SELECT count(*) FROM semantic) AS dense_rows
             FROM ranked r
             JOIN chunks c ON c.id = r.chunk_id
             JOIN namespaces n ON n.id = c.namespace_id
             LEFT JOIN projects p ON p.id = c.project_id
             ORDER BY score DESC, r.chunk_id ASC
-            """,
-            *params,
-        )
+            """
+
+        rows = await _fetch_complete(conn, build_sql, params, exact=exact, wanted=fetch_limit)
 
     results = []
     for row in rows:
@@ -3013,25 +3079,43 @@ async def search_meta_facts(
         return []
     pool = await get_pool()
     vector = np.array(query_embedding, dtype=np.float32)
-    async with acquire_search_connection(pool) as conn:
-        rows = await conn.fetch(
-            """
+    cap = settings.search_dense_exact_max_rows
+
+    def build_sql(exact: bool) -> str:
+        # Same two forms as `_dense_arm_cte`: `+ 0` takes the HNSW index out of the plan.
+        distance = "(embedding_dense <=> $2) + 0" if exact else "embedding_dense <=> $2"
+        return f"""
+            WITH near AS MATERIALIZED (
+                SELECT id, fact_type, content, source_chunk_ids, entity_ids, depth, derived_at,
+                       model_used, reflect_run_id, embedding_dense <=> $2 AS distance
+                FROM meta_facts
+                WHERE namespace_id = $1
+                  AND embedding_dense IS NOT NULL
+                ORDER BY {distance}, id ASC
+                LIMIT $3
+            )
             SELECT id::text, fact_type, content,
                    ARRAY(SELECT x::text FROM unnest(source_chunk_ids) AS x) AS source_chunk_ids,
                    ARRAY(SELECT x::text FROM unnest(entity_ids) AS x) AS entity_ids,
                    depth, derived_at::text, model_used,
                    reflect_run_id::text,
-                   1 - (embedding_dense <=> $2) AS score
-            FROM meta_facts
-            WHERE namespace_id = $1
-              AND embedding_dense IS NOT NULL
-            ORDER BY embedding_dense <=> $2, id ASC
-            LIMIT $3
-            """,
+                   1 - distance AS score
+            FROM near
+            ORDER BY distance + 0, near.id ASC
+            """
+
+    async with acquire_search_connection(pool, dense_wanted=limit) as conn:
+        count = await conn.fetchval(
+            "SELECT count(*) FROM (SELECT 1 FROM meta_facts "
+            "WHERE namespace_id = $1 AND embedding_dense IS NOT NULL LIMIT $2) AS capped",
             namespace_id,
-            vector,
-            limit,
+            cap + 1,
         )
+        exact = count <= cap
+        rows = await conn.fetch(build_sql(exact), namespace_id, vector, limit)
+        if not exact and len(rows) < min(limit, cap):
+            logger.warning("meta-fact search: index scan gave %d of %d rows, ranking exactly", len(rows), limit)
+            rows = await conn.fetch(build_sql(True), namespace_id, vector, limit)
     return [
         {
             "id": r["id"],

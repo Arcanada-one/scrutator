@@ -122,6 +122,14 @@ class Settings(BaseSettings):
 
     search_limit_default: int = 10
     search_timeout_ms: int = 5000
+    # Meaning arm. The HNSW index covers every namespace and the filters apply after it, so a filtered
+    # set of up to this many rows is ranked exactly, without the index. A larger set uses the pgvector
+    # iterative index scan (pgvector >= 0.8.0) with the settings below, local to the search transaction.
+    search_dense_exact_max_rows: int = 30000
+    search_hnsw_iterative_scan: Literal["relaxed_order", "strict_order"] = "relaxed_order"
+    search_hnsw_ef_search: int = 200  # floor; raised to the number of rows a query asks for (1..1000)
+    search_hnsw_max_scan_tuples: int = 20000
+    search_hnsw_scan_mem_multiplier: int = 1
 
     dream_dedup_threshold: float = 0.92
     dream_crossref_threshold: float = 0.7

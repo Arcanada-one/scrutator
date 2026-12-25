@@ -43,6 +43,7 @@ from scrutator.db.connection import (
     apply_schema,
     backfill_missing_section_provenance,
     backfill_sparse_postings,
+    check_search_capability,
     close_pool,
     get_pool,
 )
@@ -139,6 +140,7 @@ async def lifespan(app: FastAPI):
     try:
         await get_pool()
         await apply_schema()
+        await check_search_capability()
         backfill_task = asyncio.create_task(backfill_missing_section_provenance())
         sparse_backfill_task = asyncio.create_task(backfill_sparse_postings())
     except Exception:

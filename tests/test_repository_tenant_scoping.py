@@ -12,13 +12,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.conftest import search_fetchval
+
 
 def _make_pool_mock(mock_conn):
     transaction = AsyncMock()
     transaction.__aenter__ = AsyncMock(return_value=None)
     transaction.__aexit__ = AsyncMock(return_value=False)
     mock_conn.transaction = MagicMock(return_value=transaction)
-    mock_conn.fetchval = AsyncMock(return_value="force_custom_plan")
+    mock_conn.fetchval = AsyncMock(side_effect=search_fetchval())
     mock_pool = MagicMock()
     ctx = AsyncMock()
     ctx.__aenter__ = AsyncMock(return_value=mock_conn)
@@ -134,8 +136,8 @@ class TestMetaFactSearchPlanScope:
             await search_meta_facts(namespace_id=5, query_embedding=[0.1] * 1024, limit=5)
 
         mock_conn.transaction.assert_called_once_with(readonly=True)
-        mock_conn.execute.assert_awaited_once_with("SET LOCAL plan_cache_mode = force_custom_plan")
-        mock_conn.fetchval.assert_awaited_once_with("SHOW plan_cache_mode")
-        sql = mock_conn.fetch.call_args[0][0]
+        assert mock_conn.execute.await_args_list[0].args == ("SET LOCAL plan_cache_mode = force_custom_plan",)
+        mock_conn.fetchval.assert_any_await("SHOW plan_cache_mode")
+        sql = mock_conn.fetch.call_args_list[0][0][0]
         assert "WHERE namespace_id = $1" in sql
-        assert "ORDER BY embedding_dense <=> $2" in sql
+        assert "ORDER BY (embedding_dense <=> $2) + 0, id ASC" in sql

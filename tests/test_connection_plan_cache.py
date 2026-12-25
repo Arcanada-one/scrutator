@@ -32,7 +32,8 @@ async def test_search_connection_forces_custom_plan_inside_read_only_transaction
         assert acquired is connection
 
     connection.transaction.assert_called_once_with(readonly=True)
-    connection.execute.assert_awaited_once_with("SET LOCAL plan_cache_mode = force_custom_plan")
+    assert connection.execute.await_args_list[0].args == ("SET LOCAL plan_cache_mode = force_custom_plan",)
+    assert all("true)" in call.args[0] for call in connection.execute.await_args_list[1:])
     connection.fetchval.assert_awaited_once_with("SHOW plan_cache_mode")
     transaction.__aexit__.assert_awaited_once()
 

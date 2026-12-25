@@ -6,13 +6,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.conftest import search_fetchval
 
-def _pool(connection):
+
+def _pool(connection, matching: int = 10**6):
     transaction = AsyncMock()
     transaction.__aenter__ = AsyncMock(return_value=None)
     transaction.__aexit__ = AsyncMock(return_value=False)
     connection.transaction = MagicMock(return_value=transaction)
-    connection.fetchval = AsyncMock(return_value="force_custom_plan")
+    connection.fetchval = AsyncMock(side_effect=search_fetchval(matching))
     pool = MagicMock()
     context = AsyncMock()
     context.__aenter__ = AsyncMock(return_value=connection)
@@ -33,12 +35,13 @@ async def _hybrid_sql(*, sparse: bool) -> str:
             namespace_id=5,
             query_sparse={"token": 1.0} if sparse else None,
         )
-    return connection.fetch.call_args[0][0]
+    return connection.fetch.call_args_list[0][0][0]
 
 
 def _assert_dense_and_fts_total_order(sql: str) -> None:
     normalized = " ".join(sql.split())
-    assert normalized.count("ORDER BY c.embedding_dense <=> $1, c.id ASC") == 2
+    assert normalized.count("ORDER BY c.embedding_dense <=> $1, c.id ASC LIMIT $3") == 1
+    assert normalized.count("ORDER BY n.distance + 0, n.id ASC") == 1
     assert normalized.count("plainto_tsquery('english', $4)) DESC, c.id ASC") == 2
     assert "ORDER BY rrf_score DESC, chunk_id ASC" in normalized
 
@@ -74,7 +77,7 @@ async def test_filtered_hybrid_has_total_order_at_every_limit() -> None:
     ):
         await search_with_filters(query_text="tied query", namespace_id=5)
 
-    sql = connection.fetch.call_args[0][0]
+    sql = connection.fetch.call_args_list[0][0][0]
     _assert_dense_and_fts_total_order(sql)
     assert "ORDER BY score DESC, r.chunk_id ASC" in " ".join(sql.split())
 
@@ -88,4 +91,6 @@ async def test_meta_fact_vector_search_has_total_order() -> None:
     with patch("scrutator.db.repository.get_pool", new_callable=AsyncMock, return_value=_pool(connection)):
         await search_meta_facts(namespace_id=5, query_embedding=[0.1] * 1024, limit=5)
 
-    assert "ORDER BY embedding_dense <=> $2, id ASC" in " ".join(connection.fetch.call_args[0][0].split())
+    sql = " ".join(connection.fetch.call_args_list[0][0][0].split())
+    assert "ORDER BY embedding_dense <=> $2, id ASC" in sql
+    assert "ORDER BY distance + 0, near.id ASC" in sql

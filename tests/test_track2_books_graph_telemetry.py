@@ -30,6 +30,7 @@ from scrutator.ltm.models import IngestRequest, StructuredGraph, StructuredGraph
 from scrutator.ltm.router import ingest as ltm_ingest
 from scrutator.search.book_ingest import ingest_book_package
 from scrutator.search.searcher import search
+from tests.conftest import search_fetchval
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHUNK_1 = "11111111-1111-4111-8111-111111111111"
@@ -42,7 +43,7 @@ def _make_pool_mock(conn: AsyncMock) -> MagicMock:
     tx.__aenter__ = AsyncMock(return_value=None)
     tx.__aexit__ = AsyncMock(return_value=False)
     conn.transaction = MagicMock(return_value=tx)
-    conn.fetchval = AsyncMock(return_value="force_custom_plan")
+    conn.fetchval = AsyncMock(side_effect=search_fetchval())
     pool = MagicMock()
     cm = MagicMock()
     cm.__aenter__ = AsyncMock(return_value=conn)

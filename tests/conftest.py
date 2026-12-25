@@ -129,3 +129,23 @@ def _isolated_query_embed_cache():
 
 def pytest_configure(config):
     config.pluginmanager.register(DatabaseGate(), "database-gate")
+
+
+@pytest.fixture(autouse=True)
+def _pgvector_capability_known(monkeypatch):
+    """Mock connections have no pg_extension; tests of the version check set the flag back."""
+    from scrutator.db import connection
+
+    monkeypatch.setattr(connection, "_iterative_scan_verified", True)
+
+
+def search_fetchval(matching: int = 0):
+    """`conn.fetchval` of a search connection: the plan-mode check, then the count of matching rows.
+
+    0 rows leads to the exact form, a large number to the index form.
+    """
+
+    def answer(sql: str, *params: object) -> object:
+        return "force_custom_plan" if "plan_cache_mode" in sql else matching
+
+    return answer

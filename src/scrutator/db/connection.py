@@ -184,19 +184,64 @@ async def apply_schema() -> None:
         await conn.execute(sql)
 
 
+_MIN_PGVECTOR = (0, 8, 0)
+_HNSW_MAX_EF_SEARCH = 1000
+_iterative_scan_verified = False
+
+
+async def require_iterative_scan(conn: asyncpg.Connection) -> None:
+    """Refuse a pgvector without iterative index scans.
+
+    The installed extension version is the witness: PostgreSQL accepts `SET` of an unknown `hnsw.*`
+    name as a placeholder while the vector library is not yet loaded in the session, so reading the
+    setting back proves nothing and an old server would silently return too few results.
+    """
+    global _iterative_scan_verified  # noqa: PLW0603
+    if _iterative_scan_verified:
+        return
+    version = await conn.fetchval("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+    parts = tuple(int(part) for part in str(version).split(".") if part.isdigit())
+    if parts < _MIN_PGVECTOR:
+        raise RuntimeError(f"meaning search requires pgvector 0.8.0 or later (hnsw.iterative_scan); found {version}")
+    _iterative_scan_verified = True
+
+
+async def check_search_capability() -> None:
+    """Say at startup, in the log, when this server cannot serve meaning search."""
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            await require_iterative_scan(conn)
+    except RuntimeError as error:
+        logger.critical("search is unavailable: %s", error)
+
+
 @asynccontextmanager
-async def acquire_search_connection(pool: asyncpg.Pool) -> AsyncIterator[asyncpg.Connection]:
+async def acquire_search_connection(pool: asyncpg.Pool, *, dense_wanted: int = 0) -> AsyncIterator[asyncpg.Connection]:
     """Acquire a read-only connection that always uses parameter-aware search plans.
 
     PostgreSQL's automatic prepared-statement policy may switch from custom to generic
     plans after five executions. On the production corpus that changed the candidate
     set for identical hybrid-search inputs. Keep the override transaction-local so it
     cannot affect ingestion, graph, provenance, or maintenance queries using the pool.
+
+    The HNSW settings are transaction-local for the same reason. `dense_wanted` is the row count the
+    meaning arm asks for: a candidate list (`ef_search`) shorter than that is raised to it.
     """
     async with pool.acquire() as conn, conn.transaction(readonly=True):
         await conn.execute("SET LOCAL plan_cache_mode = force_custom_plan")
         if await conn.fetchval("SHOW plan_cache_mode") != "force_custom_plan":
             raise RuntimeError("hybrid retrieval requires PostgreSQL custom query plans")
+        await require_iterative_scan(conn)
+        ef_search = min(_HNSW_MAX_EF_SEARCH, max(settings.search_hnsw_ef_search, dense_wanted))
+        await conn.execute(
+            "SELECT set_config('hnsw.iterative_scan', $1, true), set_config('hnsw.ef_search', $2, true), "
+            "set_config('hnsw.max_scan_tuples', $3, true), set_config('hnsw.scan_mem_multiplier', $4, true)",
+            settings.search_hnsw_iterative_scan,
+            str(ef_search),
+            str(settings.search_hnsw_max_scan_tuples),
+            str(settings.search_hnsw_scan_mem_multiplier),
+        )
         yield conn
 
 
