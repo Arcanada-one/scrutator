@@ -16,6 +16,13 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    # tokenizers decides where a text is cut. The chunker hash does not contain
+    # the library version, so another version could cut differently under the
+    # same hash. It is raised by hand, together with a comparison of the chunks.
+    # This also stops its security updates: the maintainer (Arcana-SWE) reads
+    # the advisories of tokenizers by hand on the first Monday of every month.
+    ignore:
+      - dependency-name: "tokenizers"
     groups:
       python:
         patterns:
