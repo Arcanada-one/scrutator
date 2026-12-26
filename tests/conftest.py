@@ -150,6 +150,16 @@ def _pgvector_capability_known(monkeypatch):
     monkeypatch.setattr(connection, "_iterative_scan_verified", True)
 
 
+@pytest.fixture(autouse=True)
+def _no_remembered_row_counts():
+    """A set counted as large by one search test would be counted beside the search in the next one."""
+    from scrutator.db import repository
+
+    repository._counted_many.clear()
+    yield
+    repository._counted_many.clear()
+
+
 def search_fetchval(matching: int = 0):
     """`conn.fetchval` of a search connection: the plan-mode check, then the count of matching rows.
 

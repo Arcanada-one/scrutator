@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -1036,6 +1037,110 @@ async def _fetch_complete(
     return await conn.fetch(build_sql(True), *params)
 
 
+def _wide_sparse_cte(arm_rel: str, where_sql: str) -> str:
+    """The word-vector arm for a search that keeps a large part of the namespace.
+
+    Scores are summed from the postings alone; chunks are then read from the best score down until `$3` of them
+    pass, however far that is: no limit stands before the filters. The other form reads one chunk per posting.
+    Same order (score, then chunk id). Both forms add `real` values in an order that PostgreSQL chooses, so
+    chunks whose sums are one float step (1.5e-8) apart can change places between the two.
+    The lookup sees the chunk id alone and the filters stand outside it, so PostgreSQL can only take the primary
+    key there, never an index of a filter once per chunk.
+    """
+    return f"""sparse_scored AS MATERIALIZED (
+                    SELECT sp.chunk_id AS id, SUM(sp.weight * sq.q_weight) AS sparse_score
+                    FROM sparse_postings sp
+                    JOIN sparse_query sq ON sq.token = sp.token
+                    WHERE sp.namespace_id = $2
+                    GROUP BY sp.chunk_id
+                ),
+                sparse_match AS (
+                    SELECT kept.id, ROW_NUMBER() OVER (
+                        ORDER BY kept.sparse_score DESC, kept.id ASC
+                    ) AS rank
+                    FROM (
+                        SELECT o.id, o.sparse_score
+                        FROM (SELECT s.id, s.sparse_score FROM sparse_scored s ORDER BY s.sparse_score DESC, s.id ASC) o
+                        CROSS JOIN LATERAL (SELECT x.* FROM {arm_rel} x WHERE x.id = o.id OFFSET 0) c
+                        WHERE c.namespace_id = $2
+                          {where_sql}
+                        ORDER BY o.sparse_score DESC, o.id ASC
+                        LIMIT $3
+                    ) AS kept
+                ),"""
+
+
+def _narrow_sparse_cte(arm_rel: str, where_sql: str) -> str:
+    """The word-vector arm for a narrow set: PostgreSQL may start from the few chunks that pass the filters."""
+    return f"""sparse_match AS (
+                    SELECT scored.id, ROW_NUMBER() OVER (
+                        ORDER BY scored.sparse_score DESC, scored.id ASC
+                    ) AS rank
+                    FROM (
+                        SELECT sp.chunk_id AS id, SUM(sp.weight * sq.q_weight) AS sparse_score
+                        FROM sparse_postings sp
+                        JOIN sparse_query sq ON sq.token = sp.token
+                        JOIN {arm_rel} c ON c.id = sp.chunk_id
+                        WHERE sp.namespace_id = $2
+                          AND c.namespace_id = $2
+                          {where_sql}
+                        GROUP BY sp.chunk_id
+                    ) AS scored
+                    ORDER BY scored.sparse_score DESC, scored.id ASC
+                    LIMIT $3
+                ),"""
+
+
+# Unfiltered sets (namespace and condition, never a value or a search text) that had more than
+# `search_dense_exact_max_rows` rows when last counted. It only moves the next count from before the search to
+# beside it: the count is still made for every search and still decides what is returned.
+_counted_many: set[tuple[int, str]] = set()
+
+
+async def _count_beside(pool: asyncpg.Pool, namespace_id: int, where_sql: str) -> bool:
+    async with pool.acquire() as conn:
+        return await _few_rows(conn, namespace_id, where_sql, [])
+
+
+async def _search_rows(
+    pool: asyncpg.Pool,
+    namespace_id: int,
+    where_sql: str,
+    filter_params: list[Any],
+    make_sql: Callable[[bool], Callable[[bool], str]],
+    params: list[Any],
+    *,
+    generation: GenerationEligibility | None,
+    wanted: int,
+) -> list[Any]:
+    """Count the filtered set and search it. `make_sql(counted_few)` gives the `build_sql(exact)` to use.
+
+    A set that was large at the last count is searched and counted at the same time, on two connections of which
+    neither waits while holding the other. If the count now says small, the search is made again, exactly.
+    """
+    key = None if filter_params or generation is not None else (namespace_id, where_sql)
+    if key in _counted_many:
+        counting = asyncio.create_task(_count_beside(pool, namespace_id, where_sql))
+        build_sql = make_sql(False)
+        try:
+            async with acquire_search_connection(pool, dense_wanted=wanted) as conn:
+                rows = await _fetch_complete(conn, build_sql, params, exact=False, wanted=wanted)
+            few = await counting
+        finally:
+            counting.cancel()  # no effect on a finished count
+        if few:
+            _counted_many.discard(key)
+            async with acquire_search_connection(pool, dense_wanted=wanted) as conn:
+                rows = await conn.fetch(make_sql(True)(True), *params)  # the SQL a small set gets
+        return rows
+    async with acquire_search_connection(pool, dense_wanted=wanted) as conn:
+        # An eligible generation is a materialized relation: no index, always exact.
+        exact = generation is not None or await _few_rows(conn, namespace_id, where_sql, filter_params)
+        if key is not None and not exact:
+            _counted_many.add(key)
+        return await _fetch_complete(conn, make_sql(exact), params, exact=exact, wanted=wanted)
+
+
 async def hybrid_search(
     query_embedding: list[float],
     query_text: str,
@@ -1104,9 +1209,15 @@ async def hybrid_search(
         ]
         gen_cte, gen_params = _generation_cte(generation, len(params) + 1)
         params.extend(gen_params)
-        async with acquire_search_connection(pool, dense_wanted=fetch_limit) as conn:
-            # An eligible generation is a materialized relation: no index, always exact.
-            exact = generation is not None or await _few_rows(conn, namespace_id, count_sql, count_params)
+
+        def make_sql(counted_few: bool) -> Callable[[bool], str]:
+            # Wide: the filters keep a large part of the namespace. A package or a book never counts as wide;
+            # a page range on its own does, even when it holds fewer rows than the cap.
+            pages_only = (page_min is not None or page_max is not None) and not (
+                maturity or project or source_type or object_types
+            )
+            wide = generation is None and package_id is None and book_id is None and (pages_only or not counted_few)
+            sparse_cte = _wide_sparse_cte if wide else _narrow_sparse_cte
 
             def build_sql(exact: bool) -> str:
                 return f"""
@@ -1131,23 +1242,7 @@ async def hybrid_search(
                     SELECT q.token, q.q_weight
                     FROM unnest($6::text[], $7::real[]) AS q(token, q_weight)
                 ),
-                sparse_match AS (
-                    SELECT scored.id, ROW_NUMBER() OVER (
-                        ORDER BY scored.sparse_score DESC, scored.id ASC
-                    ) AS rank
-                    FROM (
-                        SELECT sp.chunk_id AS id, SUM(sp.weight * sq.q_weight) AS sparse_score
-                        FROM sparse_postings sp
-                        JOIN sparse_query sq ON sq.token = sp.token
-                        JOIN {arm_rel} c ON c.id = sp.chunk_id
-                        WHERE sp.namespace_id = $2
-                          AND c.namespace_id = $2
-                          {filter_sql}
-                        GROUP BY sp.chunk_id
-                    ) AS scored
-                    ORDER BY scored.sparse_score DESC, scored.id ASC
-                    LIMIT $3
-                ),
+                {sparse_cte(arm_rel, filter_sql)}
                 ranked AS (
                     SELECT
                         COALESCE(s.id, COALESCE(f.id, sp.id)) AS chunk_id,
@@ -1173,7 +1268,11 @@ async def hybrid_search(
                 ORDER BY r.rrf_score DESC, r.chunk_id ASC
                 """
 
-            rows = await _fetch_complete(conn, build_sql, params, exact=exact, wanted=fetch_limit)
+            return build_sql
+
+        rows = await _search_rows(
+            pool, namespace_id, count_sql, count_params, make_sql, params, generation=generation, wanted=fetch_limit
+        )
     else:
         # 2-way RRF: dense + FTS (backward-compatible)
         count_sql, count_params = build_filters(start_idx=3)
@@ -1188,10 +1287,8 @@ async def hybrid_search(
         ]
         gen_cte, gen_params = _generation_cte(generation, len(params) + 1)
         params.extend(gen_params)
-        async with acquire_search_connection(pool, dense_wanted=fetch_limit) as conn:
-            # An eligible generation is a materialized relation: no index, always exact.
-            exact = generation is not None or await _few_rows(conn, namespace_id, count_sql, count_params)
 
+        def make_sql(counted_few: bool) -> Callable[[bool], str]:
             def build_sql(exact: bool) -> str:
                 return f"""
                 WITH {gen_cte}{_dense_arm_cte(arm_rel, filter_sql, exact=exact)},
@@ -1234,7 +1331,11 @@ async def hybrid_search(
                 ORDER BY r.rrf_score DESC, r.chunk_id ASC
                 """
 
-            rows = await _fetch_complete(conn, build_sql, params, exact=exact, wanted=fetch_limit)
+            return build_sql
+
+        rows = await _search_rows(
+            pool, namespace_id, count_sql, count_params, make_sql, params, generation=generation, wanted=fetch_limit
+        )
 
     results = []
     for row in rows:

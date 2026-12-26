@@ -23,7 +23,7 @@ def _pool(connection, matching: int = 10**6):
     return pool
 
 
-async def _hybrid_sql(*, sparse: bool) -> str:
+async def _hybrid_sql(*, sparse: bool, **filters) -> str:
     from scrutator.db.repository import hybrid_search
 
     connection = AsyncMock()
@@ -34,6 +34,7 @@ async def _hybrid_sql(*, sparse: bool) -> str:
             query_text="tied query",
             namespace_id=5,
             query_sparse={"token": 1.0} if sparse else None,
+            **filters,
         )
     return connection.fetch.call_args_list[0][0][0]
 
@@ -55,6 +56,18 @@ async def test_three_way_hybrid_has_total_order_at_every_limit() -> None:
     assert "ORDER BY r.rrf_score DESC, r.chunk_id ASC" in normalized
     assert normalized.count("FROM sparse_postings sp") == 1
     assert normalized.count("FROM unnest($6::text[], $7::real[]) AS q(token, q_weight)") == 1
+    assert normalized.count("ORDER BY s.sparse_score DESC, s.id ASC") == 1
+    assert normalized.count("ORDER BY o.sparse_score DESC, o.id ASC") == 1
+    assert normalized.count("ORDER BY kept.sparse_score DESC, kept.id ASC") == 1
+
+
+@pytest.mark.asyncio
+async def test_narrow_three_way_hybrid_has_total_order_at_every_limit() -> None:
+    sql = await _hybrid_sql(sparse=True, package_id="p")
+    normalized = " ".join(sql.split())
+
+    _assert_dense_and_fts_total_order(sql)
+    assert normalized.count("FROM sparse_postings sp") == 1
     assert normalized.count("ORDER BY scored.sparse_score DESC, scored.id ASC") == 2
 
 
